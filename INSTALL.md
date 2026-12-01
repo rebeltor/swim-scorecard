@@ -293,12 +293,21 @@ swim-scorecard/
   sw.php                    Keeps a copy of the app on phones so it opens without a connection
   config.php                Your settings, including the Google sign-in values
   src/                      Server code (blocked from the web)
+  src/styles/               Sources for app.css: Tailwind settings and the input stylesheet
   data/                     Saved scorecards (blocked from the web)
-  assets/css/app.css        Styles (built with Tailwind CSS)
+  assets/css/app.css        Styles (built from src/styles with Tailwind CSS)
   assets/js/app.js          The app (Vue 3), including saving entries on the phone
   assets/js/scoring.js      Scoring rules: ties, DQs, places that move up
   assets/js/vue.global.prod.js, qrcode.js, icons.js   Bundled libraries, no CDN needed
   assets/fonts/             Barlow fonts
   nginx-example.conf        Example Nginx server block
   THIRD-PARTY-LICENSES.txt  Licenses for the bundled libraries and fonts
+```
+
+`assets/css/app.css` is a built file. The app runs as it is, with no build step. To change the
+styles, edit `src/styles/app.input.css` (or the classes in `index.php` and `app.js`), then rebuild
+from the app folder. This needs Node.js:
+
+```bash
+npx tailwindcss@3.4.19 -c src/styles/tailwind.config.js -i src/styles/app.input.css -o assets/css/app.css --minify
 ```

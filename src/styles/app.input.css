@@ -1,0 +1,124 @@
+@font-face { font-family: 'Barlow'; font-style: normal; font-weight: 400; font-display: swap; src: url('../fonts/barlow-latin-400-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Barlow'; font-style: normal; font-weight: 500; font-display: swap; src: url('../fonts/barlow-latin-500-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Barlow'; font-style: normal; font-weight: 600; font-display: swap; src: url('../fonts/barlow-latin-600-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Barlow'; font-style: normal; font-weight: 700; font-display: swap; src: url('../fonts/barlow-latin-700-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Barlow Condensed'; font-style: normal; font-weight: 600; font-display: swap; src: url('../fonts/barlow-condensed-latin-600-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Barlow Condensed'; font-style: normal; font-weight: 700; font-display: swap; src: url('../fonts/barlow-condensed-latin-700-normal.woff2') format('woff2'); }
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html { -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; }
+  body { @apply bg-deck text-ink font-sans antialiased; font-size: 16px; }
+  [v-cloak] { display: none !important; }
+  button, a, input, label { touch-action: manipulation; }
+  :focus-visible { outline: 3px solid theme('colors.home.bright'); outline-offset: 2px; border-radius: 6px; }
+  svg.icon { width: 1.25rem; height: 1.25rem; flex-shrink: 0; }
+}
+
+@layer components {
+  /* Lane rope: the one decorative element, under the scoreboard. */
+  .rope {
+    height: 6px;
+    background: repeating-linear-gradient(90deg,
+      var(--t1) 0 16px, #fff 16px 19px,
+      var(--t2) 19px 35px, #fff 35px 38px);
+  }
+  .score { @apply font-display font-bold leading-none tabular-nums; font-size: 4.25rem; letter-spacing: -0.01em; }
+
+  .input {
+    @apply block w-full rounded-lg border border-rope bg-white px-3.5 text-ink placeholder:text-ink-soft/60;
+    height: 3.25rem; font-size: 17px;
+  }
+  .input:focus { @apply border-home outline-none ring-2 ring-home/25; }
+
+  .btn { @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 font-semibold transition-colors disabled:opacity-60; height: 3.25rem; font-size: 17px; }
+  .btn-primary { @apply btn bg-home text-white active:bg-[#114f9f]; }
+  .btn-secondary { @apply btn border border-rope bg-white text-ink active:bg-deck; }
+  .btn-danger { @apply btn bg-danger text-white; }
+  .btn-small { @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 font-semibold; height: 2.75rem; font-size: 15px; }
+  .btn-next { @apply btn-small bg-ink text-white active:bg-ink/90; }
+  .btn-quiet { @apply btn-small text-home active:bg-home-tint; padding-left: .5rem; padding-right: .5rem; }
+  .icon-btn { @apply inline-flex h-11 w-11 items-center justify-center rounded-full active:bg-white/15 disabled:opacity-30; }
+  .icon-btn-light { @apply inline-flex h-11 w-11 items-center justify-center rounded-full text-ink-soft active:bg-deck disabled:opacity-30; }
+
+  .tag { @apply shrink-0 rounded-md bg-deck px-1.5 py-0.5 text-[12px] font-semibold text-ink-soft; }
+
+  /* Place picker */
+  .seg { @apply grid grid-cols-4 gap-1.5; }
+  .seg-btn {
+    @apply relative h-11 overflow-hidden rounded-lg border border-rope bg-white font-semibold text-ink-soft transition-colors;
+    font-size: 15px;
+  }
+  .seg-btn:active { @apply bg-deck; }
+
+  .pill { @apply rounded-full border border-rope bg-white px-3.5 font-semibold text-ink; height: 2.5rem; font-size: 15px; }
+  .pill[aria-pressed="true"] { @apply border-ink bg-ink text-white; }
+
+  .tab { @apply h-10 rounded-md font-semibold text-ink-soft; font-size: 15px; }
+  .tab[aria-selected="true"] { @apply bg-white text-ink shadow-sm; }
+
+  .switch { @apply h-5 w-5 rounded border-rope text-home accent-home; }
+}
+
+@layer utilities {
+  .spin svg { animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+}
+
+/* Motion that answers an action: sheets slide up, the score ticks. */
+.sheet-enter-active, .sheet-leave-active { transition: transform 0.24s cubic-bezier(.2,.8,.2,1); }
+.sheet-enter-from, .sheet-leave-to { transform: translateY(100%); }
+.fade-enter-active, .fade-leave-active { transition: opacity 0.2s ease; }
+.fade-enter-from, .fade-leave-to { opacity: 0; }
+.tick { animation: tick 0.35s ease-out; }
+@keyframes tick { 0% { transform: translateY(-6px); opacity: .4; } 100% { transform: none; opacity: 1; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}
+
+/* Team colors come from CSS variables set by the app (--t1 = first team, --t2 = second team).
+   These classes live outside @layer so Tailwind keeps them even though some are built in JavaScript. */
+:root {
+  --t1: #C8102E; --t1-on: #FFFFFF; --t1-text: #C8102E; --t1-light: #FF8A97; --t1-tint: #F7DADF;
+  --t2: #F58220; --t2-on: #12263F; --t2-text: #A3500A; --t2-light: #F8A65D; --t2-tint: #FDEBDB;
+}
+.t1-text { color: var(--t1-text); }
+.t2-text { color: var(--t2-text); }
+.t1-light { color: var(--t1-light); }
+.t2-light { color: var(--t2-light); }
+.t1-bg { background-color: var(--t1); }
+.t2-bg { background-color: var(--t2); }
+.t1-fill { background-color: var(--t1); color: var(--t1-on); }
+.t2-fill { background-color: var(--t2); color: var(--t2-on); }
+.team-chip {
+  display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle;
+  border-radius: 999px; padding: 0.2rem 0.75rem; font-family: 'Barlow Condensed', Barlow, system-ui, sans-serif;
+  font-weight: 700; font-size: 18px; line-height: 1.3;
+}
+.seg-btn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 2px; }
+.seg-btn.opt-H[aria-pressed="true"] { background-color: var(--t1); border-color: var(--t1); color: var(--t1-on); }
+.seg-btn.opt-A[aria-pressed="true"] { background-color: var(--t2); border-color: var(--t2); color: var(--t2-on); }
+.seg-btn.opt-T[aria-pressed="true"] { @apply border-ink bg-ink text-white; }
+.seg-btn.opt-T[aria-pressed="true"]::after {
+  content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 5px;
+  background: linear-gradient(90deg, var(--t1) 50%, var(--t2) 50%);
+}
+.seg-btn.opt-DQ[aria-pressed="true"] { @apply border-dq bg-dq text-white; }
+/* A team's extra finisher who can't score: grey, struck through. */
+.seg-btn.is-over[aria-pressed="true"] { background-color: #9AA3B1; border-color: #9AA3B1; color: #FFFFFF; text-decoration: line-through; }
+.chip { @apply inline-block h-2.5 w-2.5 rounded-[3px]; }
+.chip-none { @apply border border-[#B3C4D1] bg-deck; }
+.chip-H { background-color: var(--t1); }
+.chip-A { background-color: var(--t2); }
+.chip-T { background: linear-gradient(135deg, var(--t1) 50%, var(--t2) 50%); }
+.chip-DQ { @apply bg-dq; }
+.chip-over { background-color: #B9C1CC; outline: 1.5px solid #8A94A3; outline-offset: -1.5px; }
+.swatch { width: 2.25rem; height: 2.25rem; border-radius: 999px; border: 2px solid #fff; box-shadow: 0 0 0 1px #CAD7E1; }
+.swatch[aria-pressed="true"] { box-shadow: 0 0 0 3px #12263F; }
+.swatch-custom { @apply inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-dashed border-ink-soft text-ink-soft; }
+.seg-btn:disabled { cursor: default; }
+.seg-btn:disabled:not([aria-pressed="true"]) { opacity: 0.45; }
