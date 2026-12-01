@@ -176,6 +176,11 @@ start a scorecard. Following scores still works.
   - **View-only link**: for parents and fans. It shows the live score but nothing can be changed.
 
   Changes show up on everyone's phone within a few seconds.
+- **Two results for one place:** if two scorers enter different results for the same place before
+  their phones have caught up with each other (usually because one was offline), the result that
+  reached the server first counts for now. The place is flagged on every phone: a banner at the
+  top, a warning on the event, and a box under the place that asks which result is right. Tap the
+  right one and the flag clears for everyone.
 - **Teams:** tap the gear icon > **Teams** to rename the teams (up to 10 characters, since the
   names go on the buttons) and pick their colors. New scorecards use JD in red and Opp in orange,
   set in `config.php`.
@@ -217,8 +222,14 @@ start a scorecard. Following scores still works.
   of the start form. The sign-in is stored in a cookie signed with a key the app creates in the
   data folder (`auth-secret.key`). Deleting that file signs everyone out.
 - **Several people at once:** saves are queued and applied one at a time on the server, so two
-  people entering places at the same moment don't overwrite each other. If two people change
-  the same place, the last change wins.
+  people entering places at the same moment don't overwrite each other. Entries for different
+  places are all kept. If two people enter different results for the same place before their
+  phones have caught up with each other, the one that reached the server first counts and the
+  place is flagged until a scorer picks the right result (see *Two results for one place* above).
+  A scorer whose phone is showing a result can still change it, and a result is never replaced by
+  a phone that wasn't showing it. An empty place isn't a result, so clearing a place never
+  raises a flag. Settings (teams, events, points) and the "who tied" choice for a tie still go
+  by the last change.
 - **Lost connection, reloads and closed browsers:** see the next section.
 - **Backups:** each scorecard is one `.json` file in the data folder. Copy the folder to back it
   up. To remove old scorecards, delete their `.json` files (and the matching `.lock` files).
@@ -245,6 +256,10 @@ enters is lost:
   anything.
 - **A connection that hangs** (common with VPNs) is treated as offline after about 10 seconds,
   instead of leaving a save stuck.
+- **Two scorers offline at the same time** don't overwrite each other when they reconnect.
+  Entries for different places all go in. Where they entered different results for the same
+  place, the first phone back counts and the place is flagged for a scorer to check. The scorer
+  whose entry is waiting gets a message when their phone reconnects.
 - **Nothing is applied twice.** Each entry carries an id. If a phone sends an entry again because
   the confirmation was lost, the server ignores the repeat, so it can't undo a correction someone
   else made in the meantime.

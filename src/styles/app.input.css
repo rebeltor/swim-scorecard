@@ -117,8 +117,13 @@
 .chip-T { background: linear-gradient(135deg, var(--t1) 50%, var(--t2) 50%); }
 .chip-DQ { @apply bg-dq; }
 .chip-over { background-color: #B9C1CC; outline: 1.5px solid #8A94A3; outline-offset: -1.5px; }
+/* A place where scorers entered different results gets a ring on its chip. */
+.chip-flag { outline: 2px solid #B45309; outline-offset: 1px; }
 .swatch { width: 2.25rem; height: 2.25rem; border-radius: 999px; border: 2px solid #fff; box-shadow: 0 0 0 1px #CAD7E1; }
 .swatch[aria-pressed="true"] { box-shadow: 0 0 0 3px #12263F; }
 .swatch-custom { @apply inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-dashed border-ink-soft text-ink-soft; }
 .seg-btn:disabled { cursor: default; }
 .seg-btn:disabled:not([aria-pressed="true"]) { opacity: 0.45; }
+/* The button for a result another scorer entered, which isn't the one being counted. After the
+   rule above so it stays clear for people who are only following the meet. */
+.seg-btn.is-alt:not([aria-pressed="true"]) { border: 2px dashed #B45309; background-color: #FFF1D6; color: #8A4B00; opacity: 1; }

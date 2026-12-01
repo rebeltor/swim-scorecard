@@ -7,6 +7,10 @@
  * connection is back. Every few seconds the open scorecard checks the server for changes
  * made by other people. sw.php keeps a copy of the app so it opens without a connection.
  *
+ * When two scorers enter different results for the same place before their phones have
+ * caught up with each other, the server keeps the first one and lists the others in the
+ * event's "alts". The place is flagged on every phone until a scorer picks the right result.
+ *
  * Anyone can follow a scorecard. Entering places needs the scorer key from the
  * scorer link (kept on this device once opened) or an organizer signed in with Google.
  */
@@ -69,6 +73,15 @@
         (ev.splits || []).forEach(function (v, i) { if (v !== null && v !== undefined) map[i] = v; });
         ev.splits = map;
       }
+      // Other results entered for a place that a scorer still has to check: { place: [value, ...] }.
+      var alts = {};
+      if (ev.alts && typeof ev.alts === 'object') {
+        Object.keys(ev.alts).forEach(function (slot) {
+          var list = Array.isArray(ev.alts[slot]) ? ev.alts[slot].filter(function (v) { return v && v !== ev.places[slot]; }) : [];
+          if (list.length && Number(slot) < ev.places.length) alts[slot] = list;
+        });
+      }
+      ev.alts = alts;
     });
     return card;
   }
@@ -76,16 +89,23 @@
   function newEvent(id, name, relay) {
     var places = [];
     for (var i = 0; i < (relay ? 4 : 6); i++) places.push('');
-    return { id: id, name: name, relay: relay, places: places, splits: {} };
+    return { id: id, name: name, relay: relay, places: places, splits: {}, alts: {} };
   }
 
-  /** Same rules as Scorecard::applyChange on the server, for instant feedback. */
+  /**
+   * Same rules as Scorecard::applyChange on the server, for instant feedback. This phone's own
+   * entry shows as the result right away. If another scorer entered something different in
+   * the meantime, the server's answer flags the place when it arrives.
+   */
   function applyLocal(card, change) {
     var ev = change.event ? card.events.find(function (e) { return e.id === change.event; }) : null;
     switch (change.op) {
       case 'set':
         if (ev && change.slot === ev.places.length && ev.places.length < MAX_PLACES) ev.places.push('');
-        if (ev && change.slot < ev.places.length) ev.places[change.slot] = change.value;
+        if (ev && change.slot < ev.places.length) {
+          ev.places[change.slot] = change.value;
+          if (ev.alts) delete ev.alts[change.slot];
+        }
         break;
       case 'split':
         if (ev) {
@@ -101,7 +121,7 @@
         }
         break;
       case 'clear':
-        if (ev) { ev.places = ev.places.map(function () { return ''; }); ev.splits = {}; }
+        if (ev) { ev.places = ev.places.map(function () { return ''; }); ev.splits = {}; ev.alts = {}; }
         break;
       case 'rename':
         card.name = change.name;
@@ -466,8 +486,11 @@
           // Every change in the batch is settled: applied, applied before, or refused with a reason.
           markDone(id, batch.map(function (i) { return i.cid; }));
           var skipped = res.results && Array.isArray(res.results.skipped) ? res.results.skipped : [];
+          var conflicts = res.results && Array.isArray(res.results.conflicts) ? res.results.conflicts : [];
           if (skipped.length) {
             showToast((skipped.length === 1 ? 'One change wasn’t saved: ' : skipped.length + ' changes weren’t saved: ') + skipped[0].error);
+          } else if (conflicts.length && card.value && card.value.id === id) {
+            showToast('Another scorer entered a different result. Check the flagged places.', 5000);
           }
           delete res.results;
           if (card.value && card.value.id === id) adopt(res, true); else saveCardCopy(res);
@@ -617,10 +640,56 @@
       function shownIssues(ev) {
         return scores.value[ev.id].issues.filter(function (i) { return i.type !== 'over' || i.matters; });
       }
-      /** The warning triangle is only for things a scorer has to fix: a lone Tie, or a tie that needs a choice. */
+      /** The warning triangle is only for things a scorer has to fix: a lone Tie, a tie that needs a choice, or a flagged place. */
       function needsAttention(ev) {
         if (!canEdit.value) return false;
-        return shownIssues(ev).some(function (i) { return i.type === 'lone' || i.type === 'split'; });
+        return hasFlag(ev) || shownIssues(ev).some(function (i) { return i.type === 'lone' || i.type === 'split'; });
+      }
+
+      // ---------- places where scorers entered different results ----------
+      function altsAt(ev, slot) {
+        var list = ev.alts && ev.alts[slot];
+        return Array.isArray(list) ? list : [];
+      }
+      function isFlagged(ev, slot) { return altsAt(ev, slot).length > 0; }
+      function hasFlag(ev) { return ev.places.some(function (v, slot) { return isFlagged(ev, slot); }); }
+      function isAlt(ev, slot, value) { return altsAt(ev, slot).indexOf(value) >= 0; }
+      function valueLabel(value) {
+        return { H: teamName(0), A: teamName(1), T: 'Tie', DQ: 'DQ' }[value] || 'Empty';
+      }
+      /** The results to choose from: the one that counts now, then the others. */
+      function flagChoices(ev, slot) {
+        return [ev.places[slot]].concat(altsAt(ev, slot)).filter(Boolean).map(function (v) { return { value: v, label: valueLabel(v) }; });
+      }
+      function flagText(ev, slot) {
+        var labels = flagChoices(ev, slot).map(function (c) { return c.label; });
+        var list = labels.length > 2 ? labels.slice(0, -1).join(', ') + ' and ' + labels[labels.length - 1] : labels.join(' and ');
+        return 'Scorers entered ' + list + '. ' + valueLabel(ev.places[slot]) + ' counts ' +
+          (canEdit.value ? 'for now. Which is right?' : 'until a scorer checks it.');
+      }
+      var flagged = computed(function () {
+        var list = [];
+        if (card.value) {
+          card.value.events.forEach(function (ev) {
+            ev.places.forEach(function (v, slot) { if (isFlagged(ev, slot)) list.push({ event: ev.id, slot: slot }); });
+          });
+        }
+        return list;
+      });
+      var flagNotice = computed(function () {
+        var n = flagged.value.length;
+        if (!n) return null;
+        return {
+          title: 'Scorers entered different results for ' + (n === 1 ? '1 place' : n + ' places') + '.',
+          text: canEdit.value ? (n === 1 ? 'Pick the right one.' : 'Pick the right one for each.')
+            : 'The score may change when a scorer checks ' + (n === 1 ? 'it' : 'them') + '.'
+        };
+      });
+      function showFlagged() {
+        var first = flagged.value[0];
+        if (!first) return;
+        openId.value = first.event;
+        scrollToEvent(first.event);
       }
       function slotInfo(ev, slot) { return scores.value[ev.id].slots[slot]; }
       function movedTo(ev, slot) {
@@ -1012,10 +1081,18 @@
       }
 
       // ---------- entering places ----------
+      /**
+       * Every entry says what this phone was showing for the place ("was") and which other
+       * results it was showing as waiting ("knew"), so the server can tell an entry made in
+       * full view of the scorecard from one made while this phone was out of touch.
+       */
       function pick(ev, slot, value) {
         if (!canEdit.value) return;
-        var next = ev.places[slot] === value ? '' : value;
-        queueChange({ op: 'set', event: ev.id, slot: slot, value: next });
+        var was = ev.places[slot] || '';
+        var knew = altsAt(ev, slot).slice();
+        // On a flagged place a tap answers "which is right?", so tapping the selected result keeps it.
+        var next = was === value && !knew.length ? '' : value;
+        queueChange({ op: 'set', event: ev.id, slot: slot, value: next, was: was, knew: knew });
         if (next === 'H' || next === 'A') {
           var info = scores.value[ev.id].slots[slot];
           if (info && info.over && info.matters) {
@@ -1035,9 +1112,11 @@
         sheet.value = 'clear';
       }
       function confirmClear() {
-        if (clearTarget.value) queueChange({ op: 'clear', event: clearTarget.value.id });
+        var target = clearTarget.value;
+        var ev = target && card.value ? card.value.events.find(function (e) { return e.id === target.id; }) : null;
+        if (ev) queueChange({ op: 'clear', event: ev.id, was: ev.places.slice(), knew: clone(ev.alts || {}) });
         closeSheet();
-        showToast('Event cleared');
+        if (ev) showToast('Event cleared');
       }
       function scrollToEvent(id) {
         nextTick(function () {
@@ -1246,10 +1325,10 @@
       }
 
       // ---------- small helpers ----------
-      function showToast(message) {
+      function showToast(message, ms) {
         toast.value = message;
         clearTimeout(toastTimer);
-        toastTimer = setTimeout(function () { toast.value = ''; }, 2800);
+        toastTimer = setTimeout(function () { toast.value = ''; }, ms || 2800);
       }
       function icon(name) {
         var inner = ICONS[name] || '';
@@ -1329,6 +1408,8 @@
         MAX_PLACES: MAX_PLACES, POINT_ROWS: POINT_ROWS,
         fmt: S.fmt, ordinal: S.ordinal, icon: icon, when: when,
         needsAttention: needsAttention, movedTo: movedTo, rowPoints: rowPoints, pointsClass: pointsClass,
+        isFlagged: isFlagged, isAlt: isAlt, flagChoices: flagChoices, flagText: flagText,
+        flagged: flagged, flagNotice: flagNotice, showFlagged: showFlagged,
         tiesEndingAt: tiesEndingAt, splitOptions: splitOptions, splitLabel: splitLabel, issueText: issueText, shortField: shortField,
         createCard: createCard, openCard: openCard, goToCard: goToCard, goHome: goHome,
         pick: pick, setSplit: setSplit, addPlace: addPlace, askClear: askClear, confirmClear: confirmClear,

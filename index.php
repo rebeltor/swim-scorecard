@@ -191,6 +191,16 @@ $clientConfig = [
       </p>
     </div>
 
+    <div v-if="flagNotice" class="mx-auto mt-4 max-w-xl px-4 sm:px-0" role="status">
+      <div class="rounded-xl border border-[#E8C48A] bg-warn-tint px-4 py-3 text-warn">
+        <p class="flex gap-2 text-[15px] leading-relaxed">
+          <span class="mt-0.5 shrink-0" v-html="icon('alert')"></span>
+          <span><span class="font-semibold">{{ flagNotice.title }}</span> {{ flagNotice.text }}</span>
+        </p>
+        <button type="button" class="btn-quiet -ml-2 mt-1 text-warn" @click="showFlagged">Show me</button>
+      </div>
+    </div>
+
     <div v-if="card.locked" class="mx-auto mt-4 max-w-xl px-4 sm:px-0">
       <div class="rounded-xl border border-rope bg-white px-4 py-3">
         <p class="flex gap-2 text-[15px] leading-relaxed">
@@ -219,7 +229,7 @@ $clientConfig = [
               <span v-if="ev.relay" class="tag">Relay</span>
             </span>
             <span class="mt-1.5 flex gap-1" aria-hidden="true">
-              <span v-for="(v, s) in ev.places" :key="s" class="chip" :class="chipClass(ev, s)"></span>
+              <span v-for="(v, s) in ev.places" :key="s" class="chip" :class="[chipClass(ev, s), { 'chip-flag': isFlagged(ev, s) }]"></span>
             </span>
           </span>
           <span v-if="needsAttention(ev)" class="text-warn" title="Needs attention" v-html="icon('alert')"></span>
@@ -238,10 +248,17 @@ $clientConfig = [
               </div>
               <div class="seg flex-1" role="group" :aria-label="ordinal(s + 1) + ' place'">
                 <button v-for="opt in options" :key="opt.value" type="button" class="seg-btn"
-                        :class="['opt-' + opt.value, { 'is-over': v === opt.value && isOver(ev, s) }]"
+                        :class="['opt-' + opt.value, { 'is-over': v === opt.value && isOver(ev, s), 'is-alt': isAlt(ev, s, opt.value) }]"
                         :aria-pressed="v === opt.value ? 'true' : 'false'" :disabled="!canEdit" @click="pick(ev, s, opt.value)">{{ opt.label }}</button>
               </div>
               <div class="w-12 shrink-0 whitespace-nowrap text-right text-[15px] font-semibold tabular-nums" :class="pointsClass(ev, s)">{{ rowPoints(ev, s) }}</div>
+            </div>
+
+            <div v-if="isFlagged(ev, s)" class="mb-2 ml-14 mt-1 rounded-xl border border-[#E8C48A] bg-warn-tint p-3 text-warn">
+              <p class="text-[15px] leading-snug"><span class="font-semibold">Check {{ ordinal(s + 1) }} place.</span> {{ flagText(ev, s) }}</p>
+              <div v-if="canEdit" class="mt-2 flex flex-wrap gap-1.5">
+                <button v-for="c in flagChoices(ev, s)" :key="c.value" type="button" class="pill" @click="pick(ev, s, c.value)">{{ c.label }}</button>
+              </div>
             </div>
 
             <div v-for="g in tiesEndingAt(ev, s)" :key="'tie' + g.start" class="mb-2 ml-14 mt-1 rounded-xl border border-ink/15 bg-white p-3">
@@ -333,6 +350,10 @@ $clientConfig = [
           <div v-if="card.canLock" class="mb-4 rounded-xl border border-rope p-3">
             <p class="text-[15px] leading-relaxed">
               {{ card.locked ? 'This scorecard is locked. Nobody can change places until you unlock it.' : 'Lock the scorecard when the meet is over. Nobody, including scorers with the link, can change places until you unlock it.' }}
+            </p>
+            <p v-if="!card.locked && flagged.length" class="mt-2 flex gap-2 text-[15px] leading-relaxed text-warn">
+              <span class="mt-0.5 shrink-0" v-html="icon('alert')"></span>
+              <span>Scorers entered different results for {{ flagged.length === 1 ? '1 place' : flagged.length + ' places' }}. Check {{ flagged.length === 1 ? 'it' : 'them' }} before you lock.</span>
             </p>
             <button type="button" class="mt-3 w-full" :class="card.locked ? 'btn-primary' : 'btn-secondary'" :disabled="locking" @click="setLock(!card.locked)">
               <span v-html="icon(card.locked ? 'unlock' : 'lock')"></span>{{ card.locked ? 'Unlock scorecard' : 'Lock scorecard' }}
