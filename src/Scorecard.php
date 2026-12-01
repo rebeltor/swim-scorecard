@@ -15,6 +15,9 @@ declare(strict_types=1);
  * "teams" holds the two team names and colors, "limits" how many from each team can
  * score per event, and "locked" stops all changes until the organizer who created
  * the scorecard ("createdBy") unlocks it.
+ *
+ * "applied" lists the ids of the most recent changes, so a change a phone sends again
+ * after a dropped connection is recognized and not applied a second time.
  */
 final class Scorecard
 {
@@ -22,6 +25,7 @@ final class Scorecard
     public const MAX_PLACES = 12;
     public const POINT_ROWS = 8;
     public const MAX_CHANGES = 50;
+    public const APPLIED_MEMORY = 1500;
 
     private const VALUES = ['', 'H', 'A', 'T', 'DQ'];
 
@@ -104,22 +108,61 @@ final class Scorecard
     }
 
     /**
-     * Applies a batch of changes in order. Any invalid change rejects the whole batch.
+     * Applies a batch of changes in order and reports what happened to each one.
+     *
+     * Phones give every change an id ("cid") when it is made and keep it until the server
+     * confirms it. A change whose id was already applied is skipped, so a phone that sends
+     * a change again after a dropped connection never applies it twice, and never puts back
+     * a value someone else has changed since. A change that can't be applied (for example,
+     * its event was removed) is skipped and reported, and the rest of the batch still goes in.
+     *
+     * Returns [card, ['applied' => cids, 'duplicate' => cids, 'skipped' => [[cid, error], ...]]].
      */
     public static function applyChanges(array $card, mixed $changes): array
     {
         if (!is_array($changes) || !array_is_list($changes) || $changes === [] || count($changes) > self::MAX_CHANGES) {
             throw new ApiError(400, 'Send between 1 and ' . self::MAX_CHANGES . ' changes at a time.');
         }
+        $applied = array_values(array_filter((array) ($card['applied'] ?? []), 'is_string'));
+        $seen = array_flip($applied);
+        $results = ['applied' => [], 'duplicate' => [], 'skipped' => []];
+        $changed = false;
         foreach ($changes as $change) {
-            if (!is_array($change)) {
-                throw new ApiError(400, 'Each change must be an object.');
+            $cid = is_array($change) ? self::changeId($change['cid'] ?? null) : null;
+            if ($cid !== null && isset($seen[$cid])) {
+                $results['duplicate'][] = $cid;
+                continue;
             }
-            $card = self::applyChange($card, $change);
+            try {
+                if (!is_array($change)) {
+                    throw new ApiError(400, 'Each change must be an object.');
+                }
+                $card = self::applyChange($card, $change);
+            } catch (ApiError $e) {
+                if ($e->status >= 500) {
+                    throw $e;
+                }
+                $results['skipped'][] = ['cid' => $cid ?? '', 'error' => $e->getMessage()];
+                continue;
+            }
+            $changed = true;
+            if ($cid !== null) {
+                $seen[$cid] = true;
+                $applied[] = $cid;
+                $results['applied'][] = $cid;
+            }
         }
-        $card['version'] = (int) ($card['version'] ?? 0) + 1;
-        $card['updated'] = time();
-        return self::normalize($card);
+        $card['applied'] = array_slice($applied, -self::APPLIED_MEMORY);
+        if ($changed) {
+            $card['version'] = (int) ($card['version'] ?? 0) + 1;
+            $card['updated'] = time();
+        }
+        return [self::normalize($card), $results];
+    }
+
+    private static function changeId(mixed $cid): ?string
+    {
+        return is_string($cid) && preg_match('/^[A-Za-z0-9_-]{8,40}$/', $cid) === 1 ? $cid : null;
     }
 
     /**
@@ -145,7 +188,7 @@ final class Scorecard
         if (!$isScorer) {
             unset($card['editKey']);
         }
-        unset($card['createdBy']);
+        unset($card['createdBy'], $card['applied']);
         $card['isScorer'] = $isScorer;
         $card['canEdit'] = $isScorer && !$card['locked'];
         $card['canLock'] = $canLock;
@@ -334,7 +377,7 @@ final class Scorecard
                 return $i;
             }
         }
-        throw new ApiError(409, 'That event was removed by someone else. The scorecard has been reloaded.');
+        throw new ApiError(409, 'That event was removed from the scorecard.');
     }
 
     private static function int(mixed $value, int $min, int $max, string $label): int

@@ -15,6 +15,7 @@ require __DIR__ . '/ApiError.php';
 require __DIR__ . '/Store.php';
 require __DIR__ . '/Scorecard.php';
 require __DIR__ . '/Auth.php';
+require __DIR__ . '/Assets.php';
 
 /**
  * Settings from config.php merged over the defaults.

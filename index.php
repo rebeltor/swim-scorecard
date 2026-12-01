@@ -13,8 +13,7 @@ header('Referrer-Policy: same-origin');
 /** Adds the file's modified time so browsers pick up new versions after an update. */
 function asset(string $path): string
 {
-    $file = __DIR__ . '/' . $path;
-    return htmlspecialchars($path . '?v=' . (is_file($file) ? filemtime($file) : '1'), ENT_QUOTES);
+    return htmlspecialchars(Assets::url($path), ENT_QUOTES);
 }
 
 $defaults = Scorecard::withDefaults([], $config);
@@ -81,6 +80,9 @@ $clientConfig = [
 
       <section>
         <h2 class="font-display text-[24px] font-semibold">Scorecards</h2>
+        <p v-if="listLoaded && listFromPhone" class="mt-2 flex gap-2 rounded-lg bg-warn-tint px-3 py-2 text-[14px] leading-snug text-warn">
+          <span class="mt-px" v-html="icon('wifiOff')"></span><span>No connection. Showing the scorecards saved on this phone.</span>
+        </p>
         <p v-if="!listLoaded" class="mt-2 text-[15px] text-ink-soft">Loading scorecards</p>
         <p v-else-if="listError" class="mt-2 text-[15px] text-danger">{{ listError }}</p>
         <p v-else-if="!cardList.length" class="mt-2 text-[15px] text-ink-soft">No scorecards yet.</p>
@@ -91,6 +93,7 @@ $clientConfig = [
                 <span class="block truncate text-[17px] font-semibold">{{ c.name }}</span>
                 <span class="block text-[14px] text-ink-soft">{{ when(c.updated * 1000) }}</span>
               </span>
+              <span v-if="unsentCount(c.id)" class="tag bg-warn-tint text-warn">{{ unsentCount(c.id) }} unsent</span>
               <span v-if="c.locked" class="tag inline-flex items-center gap-1"><span class="[&>svg]:h-3.5 [&>svg]:w-3.5" v-html="icon('lock')"></span>Locked</span>
               <span v-else-if="hasKey(c.id) || session.signedIn" class="tag">Scorer</span>
               <span class="-rotate-90 text-ink-soft" v-html="icon('chevron')"></span>
@@ -101,7 +104,8 @@ $clientConfig = [
 
       <section v-if="session.loaded && !session.canCreate" class="mt-10 rounded-2xl border border-rope bg-white p-4">
         <h2 class="font-display text-[22px] font-semibold">Start a scorecard</h2>
-        <template v-if="session.googleReady">
+        <p v-if="session.failed" class="mt-1 text-[15px] leading-relaxed text-ink-soft">Connect to the internet to start a new scorecard.</p>
+        <template v-else-if="session.googleReady">
           <p class="mt-1 text-[15px] leading-relaxed text-ink-soft">The meet organizer signs in with Google to start a new scorecard.</p>
           <a :href="signInUrl" class="btn-secondary mt-3 w-full"><span v-html="icon('login')"></span>Sign in with Google</a>
         </template>
@@ -168,6 +172,24 @@ $clientConfig = [
       </div>
       <div class="rope"></div>
     </section>
+
+    <div v-if="outboxNotice" class="mx-auto mt-4 max-w-xl px-4 sm:px-0" role="status">
+      <div class="rounded-xl border border-[#E8C48A] bg-warn-tint px-4 py-3 text-warn">
+        <p class="flex gap-2 text-[15px] leading-relaxed">
+          <span class="mt-0.5 shrink-0" v-html="icon(outboxNotice.discard ? 'alert' : 'wifiOff')"></span>
+          <span><span class="font-semibold">{{ outboxNotice.title }}.</span> {{ outboxNotice.text }}</span>
+        </p>
+        <div v-if="outboxNotice.retry || outboxNotice.discard" class="mt-1 flex gap-1">
+          <button v-if="outboxNotice.retry" type="button" class="btn-quiet -ml-2 text-warn" @click="retryBox(card.id)">Try again now</button>
+          <button v-if="outboxNotice.discard" type="button" class="btn-quiet text-warn" @click="askDiscard">Discard</button>
+        </div>
+      </div>
+    </div>
+    <div v-else-if="offlineNote" class="mx-auto mt-4 max-w-xl px-4 sm:px-0" role="status">
+      <p class="flex gap-2 rounded-xl border border-rope bg-white px-4 py-3 text-[15px] leading-relaxed text-ink-soft">
+        <span class="mt-0.5 shrink-0" v-html="icon('wifiOff')"></span><span>{{ offlineNote }}</span>
+      </p>
+    </div>
 
     <div v-if="card.locked" class="mx-auto mt-4 max-w-xl px-4 sm:px-0">
       <div class="rounded-xl border border-rope bg-white px-4 py-3">
@@ -400,6 +422,15 @@ $clientConfig = [
           </div>
           </template>
           <p v-else class="text-[15px] text-ink-soft">Unlock the scorecard to change teams, events or points.</p>
+        </template>
+
+        <!-- Discard entries that can't be sent -->
+        <template v-else-if="sheet === 'discard'">
+          <p class="text-[16px] leading-relaxed">The places entered on this phone that never reached the server will be removed. Nothing already saved on the server changes.</p>
+          <div class="mt-5 grid grid-cols-2 gap-2">
+            <button type="button" class="btn-secondary" @click="closeSheet">Keep them</button>
+            <button type="button" class="btn-danger" @click="confirmDiscard">Discard</button>
+          </div>
         </template>
 
         <!-- Clear an event -->

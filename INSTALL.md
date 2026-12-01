@@ -20,8 +20,12 @@ There is no database. Each scorecard is saved as a small JSON file on your serve
 - The server must be able to make outgoing HTTPS requests to Google for sign-in. PHP needs
   either the curl extension or `allow_url_fopen` turned on (it is on by default).
 - A Google account to create the sign-in credentials (step 5).
-- HTTPS is recommended. Phones only allow the **Copy link** and **Share** buttons on HTTPS
-  sites. On plain HTTP, people can still press and hold the link to copy it.
+- HTTPS. Google sign-in already needs it, and two other features only work on HTTPS:
+  - The app keeps a copy of itself on each phone, so it still opens after a reload with no
+    connection. Entries are saved on the phone either way, but on plain HTTP a reload with no
+    connection shows the browser's "no internet" page until the connection is back.
+  - The **Copy link** and **Share** buttons. On plain HTTP, people can still press and hold the
+    link to copy it.
 
 ## 1. Upload the files
 
@@ -215,8 +219,7 @@ start a scorecard. Following scores still works.
 - **Several people at once:** saves are queued and applied one at a time on the server, so two
   people entering places at the same moment don't overwrite each other. If two people change
   the same place, the last change wins.
-- **Lost connection:** places entered while offline stay on the phone and are sent when the
-  connection returns. The header shows "Offline, will retry" until then.
+- **Lost connection, reloads and closed browsers:** see the next section.
 - **Backups:** each scorecard is one `.json` file in the data folder. Copy the folder to back it
   up. To remove old scorecards, delete their `.json` files (and the matching `.lock` files).
 - **Load balancers and Elastic Beanstalk:** scorecards are files on the server's own disk. On
@@ -224,7 +227,43 @@ start a scorecard. Following scores still works.
   such as Elastic Beanstalk, scorecards can disappear and servers won't see each other's
   changes. Run the app on a single server with a persistent disk, or point `data_dir` at shared
   storage such as Amazon EFS.
-- **Updating:** replace every file except `config.php` and the data folder.
+- **Updating:** replace every file except `config.php` and the data folder. Phones pick up the
+  new version the next time they open the app with a connection.
+
+## When the connection drops
+
+Pool decks have bad Wi-Fi, and phone VPNs can cut traffic without warning. Nothing a scorer
+enters is lost:
+
+- **Every tap is saved on the phone first**, in the browser's storage, before it is sent. It
+  stays there until the server confirms it, and survives a reload, a closed tab, the browser
+  being force-quit, and the phone restarting.
+- **The app opens with no connection.** It keeps a copy of itself on the phone (needs HTTPS), so
+  a reload during an outage opens the scorecard with every entry still on screen.
+- **Unsent entries go out automatically** when the connection is back, in the order they were
+  entered, including from the start screen or a reopened browser. The scorer doesn't need to do
+  anything.
+- **A connection that hangs** (common with VPNs) is treated as offline after about 10 seconds,
+  instead of leaving a save stuck.
+- **Nothing is applied twice.** Each entry carries an id. If a phone sends an entry again because
+  the confirmation was lost, the server ignores the repeat, so it can't undo a correction someone
+  else made in the meantime.
+
+What the scorer sees:
+
+| Header | Meaning |
+| --- | --- |
+| Saved | Everything is on the server |
+| Saving | Sending now |
+| Offline · 3 unsent | 3 entries are on this phone and will be sent automatically. A banner says it's safe to reload or close the page |
+| 2 not saved | The server refused them. The banner says why (for example, the scorecard was locked) and offers **Discard** |
+
+If the organizer locks a scorecard while a scorer still has unsent entries, they stay on that
+phone and are sent if the scorecard is unlocked. People following the meet see "No connection.
+Showing the score as of 7:42 PM" when their phone is offline.
+
+Unsent entries are kept by the browser, so they're lost if someone clears the browser's site
+data or scores in a private or incognito tab and closes it. Score in a normal tab.
 
 ## Troubleshooting
 
@@ -240,7 +279,9 @@ start a scorecard. Following scores still works.
 | "Swim Scorecard needs PHP 8.1 or newer" | Upgrade PHP |
 | "Something went wrong on the server" | Check the PHP or web server error log |
 | Copy link doesn't copy | The site isn't on HTTPS. Press and hold the link to copy it, or add HTTPS |
-| Other people's places don't show up | Check the phone's connection. The header says "Offline, will retry" when the server can't be reached |
+| Other people's places don't show up | Check the phone's connection. The header says "Offline" when the server can't be reached |
+| A reload with no connection shows the browser's offline page | The site isn't on HTTPS, or the phone hasn't opened the app with a connection since the last update |
+| The header says "Offline · N unsent" for a long time | The phone can't reach the server. Check its Wi-Fi, cell signal or VPN. Entries stay on the phone until it can |
 
 ## What's in the folder
 
@@ -249,11 +290,12 @@ swim-scorecard/
   index.php                 The app page
   api.php                   Saves and loads scorecards
   auth.php                  Google sign-in (this is the OAuth redirect URI)
+  sw.php                    Keeps a copy of the app on phones so it opens without a connection
   config.php                Your settings, including the Google sign-in values
   src/                      Server code (blocked from the web)
   data/                     Saved scorecards (blocked from the web)
   assets/css/app.css        Styles (built with Tailwind CSS)
-  assets/js/app.js          The app (Vue 3)
+  assets/js/app.js          The app (Vue 3), including saving entries on the phone
   assets/js/scoring.js      Scoring rules: ties, DQs, places that move up
   assets/js/vue.global.prod.js, qrcode.js, icons.js   Bundled libraries, no CDN needed
   assets/fonts/             Barlow fonts

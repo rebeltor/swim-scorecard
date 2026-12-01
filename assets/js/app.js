@@ -1,10 +1,11 @@
 /*
  * Swim Scorecard front end (Vue 3, no build step).
  *
- * Changes are applied on screen right away, queued, and sent to api.php in order.
- * Every few seconds the open scorecard checks the server for changes made by
- * other people. If the connection drops, queued changes are retried until they
- * go through.
+ * Changes are applied on screen right away, saved on this phone, and sent to api.php in
+ * order. A change stays saved on the phone until the server confirms it, so a dropped
+ * connection, a reload or a closed browser never loses an entry; it is sent when the
+ * connection is back. Every few seconds the open scorecard checks the server for changes
+ * made by other people. sw.php keeps a copy of the app so it opens without a connection.
  *
  * Anyone can follow a scorecard. Entering places needs the scorer key from the
  * scorer link (kept on this device once opened) or an organizer signed in with Google.
@@ -127,6 +128,16 @@
     return card;
   }
 
+  // ---------- talking to the server ----------
+  // Every request gives up after a few seconds. A connection that swallows requests without
+  // failing them (a phone VPN switching on, weak Wi-Fi at the pool) would otherwise leave the
+  // app waiting forever. An answer that isn't from this app, such as a Wi-Fi sign-in page,
+  // counts as no connection.
+  var network = { onChange: null };
+  function reportNetwork(ok) { if (network.onChange) network.onChange(ok); }
+  function apiError(message, status) { var e = new Error(message); e.status = status; return e; }
+  function offlineError() { var e = new Error('No connection'); e.offline = true; return e; }
+
   function request(action, options) {
     options = options || {};
     var params = new URLSearchParams({ action: action });
@@ -137,21 +148,159 @@
     if (key) headers['X-Edit-Key'] = key;
     var post = options.body !== undefined;
     if (post) { headers['Content-Type'] = 'application/json'; headers['X-Swim'] = '1'; }
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, options.timeout || 12000) : null;
     return fetch(CFG.api + '?' + params.toString(), {
       method: post ? 'POST' : 'GET',
       headers: headers,
       body: post ? JSON.stringify(options.body) : undefined,
       cache: 'no-store',
-      credentials: 'same-origin'
+      credentials: 'same-origin',
+      signal: controller ? controller.signal : undefined
     }).then(function (res) {
-      return res.json().catch(function () { return null; }).then(function (data) {
-        if (!res.ok) {
-          var err = new Error((data && data.error) || ('The server answered with error ' + res.status + '.'));
-          err.status = res.status;
-          throw err;
-        }
-        return data;
+      return res.text().then(function (text) {
+        var data;
+        try { data = JSON.parse(text); } catch (e) { data = undefined; }
+        var fromApp = data !== null && typeof data === 'object' && !Array.isArray(data);
+        if (res.ok && fromApp) { reportNetwork(true); return data; }
+        if (!res.ok && fromApp && typeof data.error === 'string') { reportNetwork(true); throw apiError(data.error, res.status); }
+        if (res.status >= 500) throw apiError('The server had a problem (error ' + res.status + ').', res.status);
+        throw offlineError();
       });
+    }).then(function (data) {
+      if (timer) clearTimeout(timer);
+      return data;
+    }, function (err) {
+      if (timer) clearTimeout(timer);
+      if (!err || !err.status) err = offlineError();
+      if (err.offline) reportNetwork(false);
+      throw err;
+    });
+  }
+
+  // ---------- saving on this phone ----------
+  // Unsent changes and the last copy of each scorecard are written to localStorage right away
+  // and to IndexedDB, which also survives the browser being force-quit. Reads take whichever
+  // copy has more, so a change written to either one is never lost.
+  var STORE_PREFIX = 'swimScorecard.v2.';
+  var Local = {
+    get: function (key) {
+      try { var raw = localStorage.getItem(STORE_PREFIX + key); return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
+    },
+    set: function (key, value) {
+      try { localStorage.setItem(STORE_PREFIX + key, JSON.stringify(value)); return true; } catch (e) { return false; }
+    },
+    remove: function (key) {
+      try { localStorage.removeItem(STORE_PREFIX + key); } catch (e) { /* storage blocked */ }
+    },
+    keys: function (prefix) {
+      var out = [];
+      try {
+        for (var i = 0; i < localStorage.length; i++) {
+          var k = localStorage.key(i);
+          if (k && k.indexOf(STORE_PREFIX + prefix) === 0) out.push(k.slice(STORE_PREFIX.length));
+        }
+      } catch (e) { /* storage blocked */ }
+      return out;
+    }
+  };
+  var Idb = (function () {
+    var opened = null;
+    function open() {
+      if (opened) return opened;
+      opened = new Promise(function (resolve) {
+        try {
+          var req = indexedDB.open('swim-scorecard', 1);
+          req.onupgradeneeded = function () { req.result.createObjectStore('kv'); };
+          req.onsuccess = function () { resolve(req.result); };
+          req.onerror = function () { resolve(null); };
+          req.onblocked = function () { resolve(null); };
+        } catch (e) { resolve(null); }
+      });
+      return opened;
+    }
+    function run(mode, work) {
+      return open().then(function (db) {
+        if (!db) return null;
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction('kv', mode);
+            var req = work(tx.objectStore('kv'));
+            tx.oncomplete = function () { resolve(req ? req.result : true); };
+            tx.onerror = tx.onabort = function () { resolve(null); };
+          } catch (e) { resolve(null); }
+        });
+      });
+    }
+    return {
+      get: function (key) { return run('readonly', function (st) { return st.get(key); }); },
+      set: function (key, value) { return run('readwrite', function (st) { st.put(value, key); return null; }); },
+      remove: function (key) { return run('readwrite', function (st) { st.delete(key); return null; }); },
+      keys: function () { return run('readonly', function (st) { return st.getAllKeys ? st.getAllKeys() : null; }); }
+    };
+  })();
+
+  function newCid() {
+    var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+    var bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    var out = '';
+    for (var i = 0; i < bytes.length; i++) out += chars[bytes[i] % chars.length];
+    return out;
+  }
+
+  /** Joins two copies of a scorecard's unsent changes, oldest first, leaving out confirmed ones. */
+  function mergeItems(a, b, done) {
+    var seen = {};
+    var list = [];
+    [a, b].forEach(function (items) {
+      (Array.isArray(items) ? items : []).forEach(function (item) {
+        if (!item || typeof item.cid !== 'string' || !item.change || seen[item.cid] || (done && done[item.cid])) return;
+        seen[item.cid] = true;
+        list.push(item);
+      });
+    });
+    return list.sort(function (x, y) { return (x.at || 0) - (y.at || 0); });
+  }
+
+  var CARD_COPIES = 25;
+  function saveCardCopy(c) {
+    if (!c || !c.id) return;
+    var value = { savedAt: Date.now(), card: clone(c) };
+    Local.set('card:' + c.id, value);
+    Idb.set('card:' + c.id, value);
+    var index = Local.get('cards');
+    index = [{ id: c.id, at: value.savedAt }].concat((Array.isArray(index) ? index : []).filter(function (e) { return e && e.id !== c.id; }));
+    index.slice(CARD_COPIES).forEach(function (e) { Local.remove('card:' + e.id); Idb.remove('card:' + e.id); });
+    Local.set('cards', index.slice(0, CARD_COPIES));
+  }
+  function newest(copies, valid) {
+    return copies.filter(valid).sort(function (x, y) { return (y.savedAt || 0) - (x.savedAt || 0); })[0] || null;
+  }
+  function readCardCopy(id) {
+    var local = Local.get('card:' + id);
+    return Idb.get('card:' + id).then(function (idb) {
+      return newest([local, idb], function (v) { return v && v.card && v.card.id === id && Array.isArray(v.card.events); });
+    });
+  }
+  function saveListCopy(cards) {
+    var value = { savedAt: Date.now(), cards: cards };
+    Local.set('list', value);
+    Idb.set('list', value);
+  }
+  /** Scorecards this phone has a saved copy of, for the start screen when there's no connection. */
+  function phoneCardList() {
+    var index = Local.get('cards');
+    return (Array.isArray(index) ? index : []).map(function (e) {
+      var copy = e && Local.get('card:' + e.id);
+      if (!copy || !copy.card || !copy.card.id) return null;
+      return { id: copy.card.id, name: copy.card.name, updated: copy.card.updated || Math.floor((copy.savedAt || 0) / 1000), locked: !!copy.card.locked };
+    }).filter(Boolean);
+  }
+  function readListCopy() {
+    var local = Local.get('list');
+    return Idb.get('list').then(function (idb) {
+      return newest([local, idb], function (v) { return v && Array.isArray(v.cards); });
     });
   }
 
@@ -209,7 +358,7 @@
       var creating = ref(false);
       var startError = ref('');
       var nameInput = ref(null);
-      var session = reactive({ loaded: false, signedIn: false, email: '', canCreate: false, googleReady: false });
+      var session = reactive({ loaded: false, failed: false, signedIn: false, email: '', canCreate: false, googleReady: false });
       var cardList = ref([]);
       var listLoaded = ref(false);
       var listError = ref('');
@@ -230,8 +379,174 @@
       var toast = ref('');
       var toastTimer = null;
 
-      var sync = reactive({ status: 'saved', queue: [], inflight: false, retryMs: 0, message: '' });
       var canEdit = computed(function () { return !!(card.value && card.value.canEdit); });
+      var serverCopy = null;              // the open scorecard as the server last sent it
+      var phoneCopyAt = ref(0);           // when the copy on screen was saved, if it came from the phone
+      var lastSeenAt = ref(0);            // when the server last confirmed the open scorecard
+      var listFromPhone = ref(0);         // when the scorecard list on screen was saved, if offline
+
+      // ---------- unsent changes ----------
+      // Each scorecard has a box of changes made on this phone that the server hasn't confirmed.
+      // The box is saved on the phone after every change, sent in order, and emptied only as the
+      // server confirms each change. Boxes keep sending even after leaving the scorecard.
+      var boxes = reactive({});
+      var net = reactive({ online: navigator.onLine !== false });
+      var lastAt = 0;
+      network.onChange = function (ok) {
+        var was = net.online;
+        net.online = ok;
+        if (ok && !was) Object.keys(boxes).forEach(function (id) { pump(id, true); });
+      };
+
+      function boxFor(id) {
+        if (!boxes[id]) boxes[id] = { items: [], done: {}, sending: false, status: 'idle', paused: '', message: '', retryMs: 0, timer: null };
+        return boxes[id];
+      }
+      function unsentCount(id) { return boxes[id] ? boxes[id].items.length : 0; }
+
+      /** Saves the box, merged with what's saved already in case another tab on this phone added changes. */
+      function persistBox(id) {
+        var box = boxFor(id);
+        var saved = Local.get('outbox:' + id);
+        box.items = mergeItems(box.items, saved && saved.items, box.done);
+        var value = clone({ items: box.items });
+        if (value.items.length) {
+          Local.set('outbox:' + id, value);
+          Idb.set('outbox:' + id, value);
+        } else {
+          Local.remove('outbox:' + id);
+          Idb.remove('outbox:' + id);
+        }
+      }
+      function loadBox(id) {
+        return Idb.get('outbox:' + id).then(function (fromIdb) {
+          var box = boxFor(id);
+          var fromLocal = Local.get('outbox:' + id);
+          var before = box.items.length;
+          box.items = mergeItems(box.items, mergeItems(fromLocal && fromLocal.items, fromIdb && fromIdb.items, box.done), box.done);
+          if (box.items.length !== before && card.value && card.value.id === id) rebuildCard();
+          return box;
+        });
+      }
+      function loadAllBoxes() {
+        var ids = {};
+        Local.keys('outbox:').forEach(function (k) { ids[k.slice(7)] = true; });
+        return Idb.keys().then(function (keys) {
+          (keys || []).forEach(function (k) { if (String(k).indexOf('outbox:') === 0) ids[String(k).slice(7)] = true; });
+          return Promise.all(Object.keys(ids).filter(function (id) { return /^[A-Za-z0-9]{12}$/.test(id); }).map(loadBox));
+        });
+      }
+      function markDone(id, cids) {
+        var box = boxFor(id);
+        cids.forEach(function (cid) { box.done[cid] = true; });
+        box.items = box.items.filter(function (i) { return !box.done[i.cid]; });
+        persistBox(id);
+      }
+
+      /** Sends the oldest unsent changes. "now" skips a scheduled retry wait. */
+      function pump(id, now) {
+        var box = boxes[id];
+        if (!box || box.sending || box.paused || !box.items.length) return;
+        if (box.timer) {
+          if (!now) return;
+          clearTimeout(box.timer);
+          box.timer = null;
+        }
+        var batch = clone(box.items.slice(0, 50));
+        box.sending = true;
+        request('change', {
+          id: id,
+          timeout: 15000,
+          body: { changes: batch.map(function (i) { return Object.assign({ cid: i.cid }, i.change); }) }
+        }).then(function (res) {
+          box.sending = false;
+          box.retryMs = 0;
+          box.status = 'idle';
+          box.message = '';
+          // Every change in the batch is settled: applied, applied before, or refused with a reason.
+          markDone(id, batch.map(function (i) { return i.cid; }));
+          var skipped = res.results && Array.isArray(res.results.skipped) ? res.results.skipped : [];
+          if (skipped.length) {
+            showToast((skipped.length === 1 ? 'One change wasn’t saved: ' : skipped.length + ' changes weren’t saved: ') + skipped[0].error);
+          }
+          delete res.results;
+          if (card.value && card.value.id === id) adopt(res, true); else saveCardCopy(res);
+          pump(id);
+        }).catch(function (err) {
+          box.sending = false;
+          sendFailed(id, box, err);
+        });
+      }
+
+      function sendFailed(id, box, err) {
+        if (err.offline || err.status >= 500) {
+          // No connection, or the server had a problem: keep everything and try again.
+          box.status = err.offline ? 'offline' : 'error';
+          box.message = err.offline ? '' : err.message;
+          box.retryMs = Math.min(box.retryMs ? box.retryMs * 2 : 2000, err.offline ? 15000 : 30000);
+          box.timer = setTimeout(function () { box.timer = null; pump(id); }, box.retryMs);
+          return;
+        }
+        if (err.status === 404) {
+          // The scorecard was deleted from the server, so there is nothing to save these to.
+          discardBox(id);
+          if (card.value && card.value.id === id) { view.value = 'missing'; loadError.value = err.message; }
+          return;
+        }
+        // Refused for a reason only a person can fix. Keep the changes until someone decides.
+        box.status = 'paused';
+        box.paused = err.status === 423 ? 'locked' : (err.status === 403 ? 'forbidden' : 'refused');
+        box.message = err.message;
+        if (err.status === 403) forgetKey(id);
+        if (card.value && card.value.id === id) refresh();
+      }
+
+      function retryBox(id) {
+        var box = boxFor(id);
+        box.paused = '';
+        box.status = 'idle';
+        box.retryMs = 0;
+        pump(id, true);
+        if (view.value === 'card') poll();
+      }
+      function discardBox(id) {
+        var box = boxFor(id);
+        markDone(id, box.items.map(function (i) { return i.cid; }));
+        box.paused = '';
+        box.status = 'idle';
+        if (card.value && card.value.id === id) rebuildCard();
+      }
+      var discardTarget = ref(null);
+      function askDiscard() {
+        if (!card.value) return;
+        discardTarget.value = card.value.id;
+        sheet.value = 'discard';
+      }
+      function confirmDiscard() {
+        if (discardTarget.value) discardBox(discardTarget.value);
+        closeSheet();
+        showToast('Unsent entries discarded');
+      }
+
+      /** Tries to get changes to the server before the page is hidden or closed. Repeats are ignored by the server. */
+      function sendBeforeLeaving() {
+        Object.keys(boxes).forEach(function (id) {
+          var box = boxes[id];
+          if (!box.items.length || box.paused) return;
+          var batch = clone(box.items.slice(0, 50));
+          var headers = { 'Content-Type': 'application/json', 'X-Swim': '1' };
+          if (keyFor(id)) headers['X-Edit-Key'] = keyFor(id);
+          try {
+            fetch(CFG.api + '?action=change&id=' + encodeURIComponent(id), {
+              method: 'POST',
+              keepalive: true,
+              credentials: 'same-origin',
+              headers: headers,
+              body: JSON.stringify({ changes: batch.map(function (i) { return Object.assign({ cid: i.cid }, i.change); }) })
+            }).catch(function () { /* sent again on the next visit */ });
+          } catch (e) { /* keepalive not supported */ }
+        });
+      }
 
       // ---------- teams ----------
       var teams = computed(function () {
@@ -394,28 +709,92 @@
         return s.placesScored + ' of ' + s.scoringPlaces + ' scoring places filled. Places nobody fills don’t score.';
       }
 
-      // ---------- sync ----------
+      // ---------- connection status ----------
+      var openBox = computed(function () { return card.value ? boxes[card.value.id] || null : null; });
       var syncLabel = computed(function () {
-        if (card.value && card.value.locked) return 'Locked';
-        if (!canEdit.value) return sync.status === 'offline' ? 'Offline, will retry' : 'Live, view only';
-        if (sync.status === 'saving') return 'Saving';
-        if (sync.status === 'offline') return 'Offline, will retry';
-        if (sync.status === 'error') return sync.message || 'Not saved, retrying';
+        var c = card.value;
+        if (!c) return '';
+        var box = openBox.value, n = box ? box.items.length : 0;
+        if (n && box.paused) return n + ' not saved';
+        if (n && (box.status === 'offline' || !net.online)) return 'Offline · ' + n + ' unsent';
+        if (n && box.status === 'error') return 'Server problem · ' + n + ' unsent';
+        if (n) return 'Saving';
+        if (c.locked) return 'Locked';
+        if (!net.online || phoneCopyAt.value) return 'Offline';
+        if (!canEdit.value) return 'Live, view only';
         return 'Saved';
       });
       var syncDot = computed(function () {
-        if (card.value && card.value.locked) return 'bg-white/50';
-        return { saving: 'bg-away', offline: 'bg-white/50', error: 'bg-danger' }[sync.status] || 'bg-[#4ADE80]';
+        var c = card.value, box = openBox.value, n = box ? box.items.length : 0;
+        if (n && (box.paused || box.status === 'error')) return 'bg-[#FF7A6E]';
+        if (n && (box.status === 'offline' || !net.online)) return 'bg-white/50';
+        if (n) return 'bg-away';
+        if ((c && c.locked) || !net.online || phoneCopyAt.value) return 'bg-white/50';
+        return 'bg-[#4ADE80]';
       });
 
-      function adopt(serverCard, fromPoll) {
-        if (fromPoll && serverCard.version < version) return;
+      /** The banner for entries that are saved on this phone but not on the server yet. */
+      var outboxNotice = computed(function () {
+        var box = openBox.value;
+        if (!box || !box.items.length) return null;
+        var n = box.items.length;
+        var entries = n === 1 ? '1 entry is' : n + ' entries are';
+        var them = n === 1 ? 'it' : 'them';
+        if (box.paused === 'locked') {
+          return { title: (n === 1 ? '1 entry' : n + ' entries') + ' not saved', discard: true,
+            text: 'The scorecard was locked before ' + (n === 1 ? 'this entry' : 'these entries') + ' from this phone reached the server. ' +
+              (n === 1 ? 'It’s' : 'They’re') + ' kept on this phone and will be sent if the organizer unlocks the scorecard.' };
+        }
+        if (box.paused === 'forbidden') {
+          return { title: (n === 1 ? '1 entry' : n + ' entries') + ' not saved', retry: true, discard: true,
+            text: 'This phone can’t change this scorecard anymore. Open the scorer link again and tap Try again to send ' + them + '.' };
+        }
+        if (box.paused) {
+          return { title: (n === 1 ? '1 entry' : n + ' entries') + ' not saved', retry: true, discard: true, text: box.message };
+        }
+        if (box.status === 'offline' || !net.online) {
+          return { title: 'No connection', retry: true,
+            text: entries + ' saved on this phone and will be sent automatically when the connection is back. It’s safe to reload or close this page.' };
+        }
+        if (box.status === 'error') {
+          return { title: 'Not saved on the server yet', retry: true,
+            text: entries + ' saved on this phone. ' + (box.message ? box.message + ' ' : '') + 'Trying again automatically.' };
+        }
+        return null;
+      });
+      /** Shown when nothing is waiting to be sent but the score on screen may be out of date. */
+      var offlineNote = computed(function () {
+        if (!card.value || outboxNotice.value || (net.online && !phoneCopyAt.value)) return '';
+        var at = lastSeenAt.value || phoneCopyAt.value;
+        var note = 'No connection. Showing the score as of ' + timeOf(at) + '.';
+        return canEdit.value ? note + ' Places you enter are saved on this phone and sent when the connection is back.' : note;
+      });
+
+      // ---------- keeping the open scorecard current ----------
+      function rebuildCard() {
+        if (!serverCopy) return;
+        var local = clone(serverCopy);
+        boxFor(local.id).items.forEach(function (i) { applyLocal(local, i.change); });
+        card.value = local;
+      }
+
+      /** Takes a scorecard from the server and puts this phone's unsent changes back on top. */
+      function adopt(serverCard, checkVersion) {
+        if (checkVersion && serverCard.version < version) return;
         normalize(serverCard);
         version = serverCard.version;
         if (serverCard.editKey) rememberKey(serverCard.id, serverCard.editKey);
-        var local = clone(serverCard);
-        sync.queue.forEach(function (change) { applyLocal(local, change); });
-        card.value = local;
+        serverCopy = clone(serverCard);
+        saveCardCopy(serverCard);
+        phoneCopyAt.value = 0;
+        lastSeenAt.value = Date.now();
+        var box = boxFor(serverCard.id);
+        if (box.paused === 'locked' && !serverCard.locked) {
+          box.paused = '';
+          box.status = 'idle';
+          pump(serverCard.id, true);
+        }
+        rebuildCard();
       }
 
       function versionTag() {
@@ -426,47 +805,20 @@
       function queueChange(change) {
         if (!card.value) return;
         if (!canEdit.value) { showToast(card.value.locked ? 'This scorecard is locked' : 'This scorecard is view-only for you'); return; }
-        applyLocal(card.value, change);
-        sync.queue.push(change);
-        flush();
-      }
-
-      function flush() {
-        if (sync.inflight || !sync.queue.length || !card.value) return;
-        var batch = sync.queue.splice(0, 50);
         var id = card.value.id;
-        sync.inflight = true;
-        sync.status = 'saving';
-        request('change', { id: id, body: { changes: batch } }).then(function (serverCard) {
-          sync.inflight = false;
-          sync.retryMs = 0;
-          adopt(serverCard, false);
-          sync.status = sync.queue.length ? 'saving' : 'saved';
-          flush();
-        }).catch(function (err) {
-          sync.inflight = false;
-          if (err.status && err.status < 500) {
-            // The server refused these changes (for example, someone removed the event). Show the real state.
-            sync.status = 'saved';
-            showToast(err.message);
-            if (err.status === 404) { view.value = 'missing'; loadError.value = err.message; return; }
-            if (err.status === 403) { sync.queue.splice(0); forgetKey(id); }
-            refresh();
-            flush();
-            return;
-          }
-          sync.queue.unshift.apply(sync.queue, batch);
-          sync.status = err.status ? 'error' : 'offline';
-          sync.message = err.status ? err.message : '';
-          sync.retryMs = Math.min((sync.retryMs || 1000) * 2, 20000);
-          setTimeout(flush, sync.retryMs);
-        });
+        var box = boxFor(id);
+        lastAt = Math.max(Date.now(), lastAt + 1);
+        box.items.push({ cid: newCid(), change: clone(change), at: lastAt });
+        persistBox(id);
+        applyLocal(card.value, change);
+        pump(id);
       }
 
       function refresh() {
         if (!card.value) return Promise.resolve();
-        return request('get', { id: card.value.id }).then(function (c) {
-          if (!sync.inflight) adopt(c, false);
+        var id = card.value.id;
+        return request('get', { id: id }).then(function (c) {
+          if (card.value && card.value.id === id) adopt(c, true);
         }).catch(function () { /* the next poll will try again */ });
       }
 
@@ -476,18 +828,25 @@
       }
 
       function poll() {
-        if (view.value !== 'card' || !card.value || document.hidden || sync.inflight || sync.queue.length) {
+        clearTimeout(pollTimer);
+        if (view.value !== 'card' || !card.value || document.hidden) {
           schedulePoll();
           return;
         }
         var id = card.value.id;
-        request('get', { id: id, version: versionTag() }).then(function (res) {
+        request('get', { id: id, version: versionTag(), timeout: 10000 }).then(function (res) {
           if (!card.value || card.value.id !== id) return;
-          if (!res.unchanged && !sync.inflight && !sync.queue.length) adopt(res, true);
-          if (sync.status === 'offline' || sync.status === 'error') sync.status = 'saved';
+          if (!res.unchanged) {
+            adopt(res, true);
+          } else {
+            phoneCopyAt.value = 0;
+            lastSeenAt.value = Date.now();
+          }
         }).catch(function (err) {
-          if (!err.status) sync.status = 'offline';
-          else if (err.status === 404) { view.value = 'missing'; loadError.value = err.message; }
+          if (err.status === 404 && card.value && card.value.id === id) {
+            view.value = 'missing';
+            loadError.value = err.message;
+          }
         }).then(schedulePoll);
       }
 
@@ -495,20 +854,35 @@
       function loadSession() {
         return request('session').then(function (s) {
           session.loaded = true;
+          session.failed = false;
           session.signedIn = !!s.signedIn;
           session.email = s.email || '';
           session.canCreate = !!s.canCreate;
           session.googleReady = !!s.googleReady;
-        }).catch(function () { session.loaded = true; });
+        }).catch(function () { session.loaded = true; session.failed = true; });
       }
       function loadList() {
         listError.value = '';
         return request('list').then(function (res) {
           cardList.value = Array.isArray(res.cards) ? res.cards : [];
           listLoaded.value = true;
+          listFromPhone.value = 0;
+          saveListCopy(cardList.value);
+          if (session.failed) loadSession();
         }).catch(function (err) {
-          listLoaded.value = true;
-          listError.value = err.status ? err.message : 'The scorecards couldn’t be loaded. Check your connection.';
+          return readListCopy().then(function (copy) {
+            listLoaded.value = true;
+            if (err.status) { listError.value = err.message; return; }
+            // No connection: show the last list plus every scorecard saved on this phone.
+            var list = copy ? copy.cards.slice() : [];
+            var known = {};
+            list.forEach(function (c) { known[c.id] = true; });
+            phoneCardList().forEach(function (c) { if (!known[c.id]) { known[c.id] = true; list.push(c); } });
+            if (!list.length) { listError.value = 'The scorecards couldn’t be loaded. Check your connection.'; return; }
+            list.sort(function (a, b) { return (b.updated || 0) - (a.updated || 0); });
+            cardList.value = list;
+            listFromPhone.value = copy ? copy.savedAt : Date.now();
+          });
         });
       }
       function hasKey(id) { return !!keyFor(id); }
@@ -532,18 +906,26 @@
         showToast(SIGN_IN_MESSAGES[result] || SIGN_IN_MESSAGES.error);
       }
 
-      function enterCard(c) {
+      /** Shows a scorecard. savedAt is set when it is the copy saved on this phone. */
+      function enterCard(c, savedAt) {
         normalize(c);
-        sync.queue.splice(0);
-        sync.status = 'saved';
-        version = c.version;
-        card.value = c;
+        version = c.version || 0;
+        if (c.editKey) rememberKey(c.id, c.editKey);
+        serverCopy = clone(c);
+        if (savedAt) {
+          phoneCopyAt.value = savedAt;
+        } else {
+          phoneCopyAt.value = 0;
+          lastSeenAt.value = Date.now();
+          saveCardCopy(c);
+        }
+        rebuildCard();
         ticked.value = false;
         view.value = 'card';
-        if (c.editKey) rememberKey(c.id, c.editKey);
-        var firstOpen = c.events.find(function (ev) { return S.scoreEvent(ev, c.points).entered === 0; });
+        var shown = card.value;
+        var firstOpen = shown.events.find(function (ev) { return S.scoreEvent(ev, shown.points).entered === 0; });
         openId.value = firstOpen ? firstOpen.id : null;
-        document.title = c.name + ' · Swim Scorecard';
+        document.title = shown.name + ' · Swim Scorecard';
         nextTick(function () {
           watchBoard();
           setTimeout(function () { ticked.value = true; }, 50);
@@ -554,11 +936,29 @@
       function openCard(id) {
         pendingId.value = id;
         view.value = 'loading';
-        request('get', { id: id }).then(enterCard).catch(function (err) {
-          loadError.value = err.status === 404 || err.status === 400
-            ? 'Check that the link was copied in full, or start a new scorecard.'
-            : (err.status ? err.message : 'The server couldn’t be reached. Check your connection and try again.');
-          view.value = err.status === 404 || err.status === 400 ? 'missing' : 'error';
+        card.value = null;
+        serverCopy = null;
+        Promise.all([readCardCopy(id), loadBox(id)]).then(function (got) {
+          if (pendingId.value !== id) return;
+          var copy = got[0];
+          if (copy && view.value === 'loading') enterCard(copy.card, copy.savedAt || 1);
+          pump(id, true);
+          request('get', { id: id, timeout: 10000 }).then(function (c) {
+            if (pendingId.value !== id) return;
+            if (view.value === 'card' && card.value && card.value.id === id) adopt(c, false);
+            else enterCard(c, 0);
+          }).catch(function (err) {
+            if (pendingId.value !== id) return;
+            if (err.status === 404 || err.status === 400) {
+              if (err.status === 404) discardBox(id);
+              loadError.value = 'Check that the link was copied in full, or start a new scorecard.';
+              view.value = 'missing';
+            } else if (view.value !== 'card') {
+              loadError.value = err.status ? err.message : 'The server couldn’t be reached, and this phone doesn’t have a saved copy of this scorecard yet. Check your connection and try again.';
+              view.value = 'error';
+            }
+            // Otherwise keep showing the copy saved on this phone. Polling keeps trying.
+          });
         });
       }
 
@@ -572,6 +972,8 @@
           if (!card.value || card.value.id !== id || view.value !== 'card') openCard(id);
         } else {
           card.value = null;
+          serverCopy = null;
+          pendingId.value = null;
           view.value = 'start';
           document.title = 'Swim Scorecard';
           loadList();
@@ -584,11 +986,8 @@
       }
 
       function goHome() {
-        if (sync.queue.length || sync.inflight) {
-          showToast('Still saving. Try again in a moment.');
-          flush();
-          return;
-        }
+        // Unsent entries stay saved on this phone and keep sending in the background.
+        closeSheet();
         history.pushState(null, '', location.pathname);
         route();
       }
@@ -603,7 +1002,8 @@
           creating.value = false;
           newName.value = '';
           history.pushState(null, '', '?s=' + encodeURIComponent(c.id));
-          enterCard(c);
+          pendingId.value = c.id;
+          enterCard(c, 0);
         }).catch(function (err) {
           creating.value = false;
           startError.value = err.status ? err.message : 'The server couldn’t be reached. Check your connection and try again.';
@@ -661,11 +1061,11 @@
       var locking = ref(false);
       function setLock(locked) {
         if (!card.value || !card.value.canLock || locking.value) return;
-        if (sync.queue.length || sync.inflight) { showToast('Still saving. Try again in a moment.'); flush(); return; }
+        if (unsentCount(card.value.id)) { showToast('Still saving entries. Try again in a moment.'); pump(card.value.id, true); return; }
         locking.value = true;
         request('lock', { id: card.value.id, body: { locked: locked } }).then(function (c) {
           locking.value = false;
-          adopt(c, false);
+          adopt(c, true);
           showToast(locked ? 'Scorecard locked' : 'Scorecard unlocked');
           if (sheet.value === 'settings') closeSheet();
         }).catch(function (err) {
@@ -677,7 +1077,7 @@
 
       // ---------- sheets ----------
       var sheetTitle = computed(function () {
-        return { share: 'Share this scorecard', rename: 'Rename', settings: 'Scorecard settings', clear: 'Clear this event?' }[sheet.value] || '';
+        return { share: 'Share this scorecard', rename: 'Rename', settings: 'Scorecard settings', clear: 'Clear this event?', discard: 'Discard unsent entries?' }[sheet.value] || '';
       });
       function closeSheet() { sheet.value = null; formError.value = ''; copied.value = ''; }
 
@@ -855,6 +1255,9 @@
         var inner = ICONS[name] || '';
         return '<svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' + inner + '</svg>';
       }
+      function timeOf(ts) {
+        return ts ? new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : 'the last update';
+      }
       function when(ts) {
         if (!ts) return '';
         var d = new Date(ts), now = new Date();
@@ -872,25 +1275,47 @@
       }
 
       // ---------- lifecycle ----------
+      function sendAll() { Object.keys(boxes).forEach(function (id) { pump(id, true); }); }
+      function resume() {
+        sendAll();
+        if (view.value === 'card') poll();
+        else if (view.value === 'start') loadList();
+      }
+      function registerOfflineCopy() {
+        if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+        navigator.serviceWorker.register('sw.php', { scope: './' }).catch(function () { /* the app still works online */ });
+      }
+
       Vue.onMounted(function () {
         window.addEventListener('popstate', route);
         document.addEventListener('visibilitychange', function () {
-          if (!document.hidden && view.value === 'card') { flush(); poll(); }
+          if (document.hidden) sendBeforeLeaving();
+          else resume();
         });
-        window.addEventListener('online', function () { flush(); poll(); });
+        window.addEventListener('pagehide', sendBeforeLeaving);
+        window.addEventListener('pageshow', function (e) { if (e.persisted) resume(); });
+        window.addEventListener('online', function () { net.online = true; resume(); });
+        window.addEventListener('offline', function () { net.online = false; });
+        // Another tab on this phone changed a scorecard's unsent entries.
+        window.addEventListener('storage', function (e) {
+          if (!e.key || e.key.indexOf(STORE_PREFIX + 'outbox:') !== 0) return;
+          var id = e.key.slice((STORE_PREFIX + 'outbox:').length);
+          if (/^[A-Za-z0-9]{12}$/.test(id)) loadBox(id).then(function () { pump(id); });
+        });
         window.addEventListener('keydown', function (e) { if (e.key === 'Escape' && sheet.value) closeSheet(); });
-        window.addEventListener('beforeunload', function (e) {
-          if (sync.queue.length || sync.inflight) { e.preventDefault(); e.returnValue = ''; }
-        });
         readSignInResult();
         loadSession();
         route();
+        loadAllBoxes().then(sendAll);
+        registerOfflineCopy();
       });
 
       return {
         view: view, card: card, pendingId: pendingId, loadError: loadError,
         newName: newName, creating: creating, startError: startError, nameInput: nameInput,
         session: session, cardList: cardList, listLoaded: listLoaded, listError: listError, hasKey: hasKey,
+        net: net, outboxNotice: outboxNotice, offlineNote: offlineNote, listFromPhone: listFromPhone, unsentCount: unsentCount,
+        retryBox: retryBox, askDiscard: askDiscard, confirmDiscard: confirmDiscard, timeOf: timeOf,
         signInUrl: signInUrl, signOut: signOut, canEdit: canEdit, viewUrl: viewUrl, scorerUrl: scorerUrl,
         teams: teams, teamName: teamName, teamStyle: teamStyle, options: options, SWATCHES: SWATCHES,
         draftTeams: draftTeams, draftLimits: draftLimits, chipStyle: chipStyle, pickSwatch: pickSwatch, saveTeams: saveTeams,
