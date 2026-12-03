@@ -32,7 +32,7 @@ There is no database. Each scorecard is saved as a small JSON file on your serve
 Copy the `swim-scorecard` folder into your web root. For example:
 
 ```bash
-sudo unzip swim-scorecard.zip -d /var/www/html/
+sudo unzip swim-scorecard.zip -d /var/www/html/swim-scorecard
 ```
 
 The app is then at `https://your-server/swim-scorecard/`. Rename the folder to change that
@@ -57,7 +57,7 @@ The user your web server runs as needs to be able to write to the `data` folder.
 | Amazon Linux, RHEL, Rocky, Alma with Nginx | `nginx` |
 
 ```bash
-sudo chown -R www-data:www-data /var/www/html/swim-scorecard/data
+sudo chown -R apache:apache /var/www/html/swim-scorecard/data
 sudo chmod 770 /var/www/html/swim-scorecard/data
 ```
 
@@ -73,7 +73,7 @@ directly, even if step 4 is missed.
 
 ```bash
 sudo mkdir -p /var/lib/swim-scorecard
-sudo chown www-data:www-data /var/lib/swim-scorecard
+sudo chown apache:apache /var/lib/swim-scorecard
 sudo chmod 770 /var/lib/swim-scorecard
 ```
 
