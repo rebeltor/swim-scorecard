@@ -13,8 +13,7 @@ header('Referrer-Policy: same-origin');
 /** Adds the file's modified time so browsers pick up new versions after an update. */
 function asset(string $path): string
 {
-    $file = __DIR__ . '/' . $path;
-    return htmlspecialchars($path . '?v=' . (is_file($file) ? filemtime($file) : '1'), ENT_QUOTES);
+    return htmlspecialchars(Assets::url($path), ENT_QUOTES);
 }
 
 $defaults = Scorecard::withDefaults([], $config);
@@ -81,6 +80,9 @@ $clientConfig = [
 
       <section>
         <h2 class="font-display text-[24px] font-semibold">Scorecards</h2>
+        <p v-if="listLoaded && listFromPhone" class="mt-2 flex gap-2 rounded-lg bg-warn-tint px-3 py-2 text-[14px] leading-snug text-warn">
+          <span class="mt-px" v-html="icon('wifiOff')"></span><span>No connection. Showing the scorecards saved on this phone.</span>
+        </p>
         <p v-if="!listLoaded" class="mt-2 text-[15px] text-ink-soft">Loading scorecards</p>
         <p v-else-if="listError" class="mt-2 text-[15px] text-danger">{{ listError }}</p>
         <p v-else-if="!cardList.length" class="mt-2 text-[15px] text-ink-soft">No scorecards yet.</p>
@@ -91,6 +93,7 @@ $clientConfig = [
                 <span class="block truncate text-[17px] font-semibold">{{ c.name }}</span>
                 <span class="block text-[14px] text-ink-soft">{{ when(c.updated * 1000) }}</span>
               </span>
+              <span v-if="unsentCount(c.id)" class="tag bg-warn-tint text-warn">{{ unsentCount(c.id) }} unsent</span>
               <span v-if="c.locked" class="tag inline-flex items-center gap-1"><span class="[&>svg]:h-3.5 [&>svg]:w-3.5" v-html="icon('lock')"></span>Locked</span>
               <span v-else-if="hasKey(c.id) || session.signedIn" class="tag">Scorer</span>
               <span class="-rotate-90 text-ink-soft" v-html="icon('chevron')"></span>
@@ -101,7 +104,8 @@ $clientConfig = [
 
       <section v-if="session.loaded && !session.canCreate" class="mt-10 rounded-2xl border border-rope bg-white p-4">
         <h2 class="font-display text-[22px] font-semibold">Start a scorecard</h2>
-        <template v-if="session.googleReady">
+        <p v-if="session.failed" class="mt-1 text-[15px] leading-relaxed text-ink-soft">Connect to the internet to start a new scorecard.</p>
+        <template v-else-if="session.googleReady">
           <p class="mt-1 text-[15px] leading-relaxed text-ink-soft">The meet organizer signs in with Google to start a new scorecard.</p>
           <a :href="signInUrl" class="btn-secondary mt-3 w-full"><span v-html="icon('login')"></span>Sign in with Google</a>
         </template>
@@ -169,6 +173,34 @@ $clientConfig = [
       <div class="rope"></div>
     </section>
 
+    <div v-if="outboxNotice" class="mx-auto mt-4 max-w-xl px-4 sm:px-0" role="status">
+      <div class="rounded-xl border border-[#E8C48A] bg-warn-tint px-4 py-3 text-warn">
+        <p class="flex gap-2 text-[15px] leading-relaxed">
+          <span class="mt-0.5 shrink-0" v-html="icon(outboxNotice.discard ? 'alert' : 'wifiOff')"></span>
+          <span><span class="font-semibold">{{ outboxNotice.title }}.</span> {{ outboxNotice.text }}</span>
+        </p>
+        <div v-if="outboxNotice.retry || outboxNotice.discard" class="mt-1 flex gap-1">
+          <button v-if="outboxNotice.retry" type="button" class="btn-quiet -ml-2 text-warn" @click="retryBox(card.id)">Try again now</button>
+          <button v-if="outboxNotice.discard" type="button" class="btn-quiet text-warn" @click="askDiscard">Discard</button>
+        </div>
+      </div>
+    </div>
+    <div v-else-if="offlineNote" class="mx-auto mt-4 max-w-xl px-4 sm:px-0" role="status">
+      <p class="flex gap-2 rounded-xl border border-rope bg-white px-4 py-3 text-[15px] leading-relaxed text-ink-soft">
+        <span class="mt-0.5 shrink-0" v-html="icon('wifiOff')"></span><span>{{ offlineNote }}</span>
+      </p>
+    </div>
+
+    <div v-if="flagNotice" class="mx-auto mt-4 max-w-xl px-4 sm:px-0" role="status">
+      <div class="rounded-xl border border-[#E8C48A] bg-warn-tint px-4 py-3 text-warn">
+        <p class="flex gap-2 text-[15px] leading-relaxed">
+          <span class="mt-0.5 shrink-0" v-html="icon('alert')"></span>
+          <span><span class="font-semibold">{{ flagNotice.title }}</span> {{ flagNotice.text }}</span>
+        </p>
+        <button type="button" class="btn-quiet -ml-2 mt-1 text-warn" @click="showFlagged">Show me</button>
+      </div>
+    </div>
+
     <div v-if="card.locked" class="mx-auto mt-4 max-w-xl px-4 sm:px-0">
       <div class="rounded-xl border border-rope bg-white px-4 py-3">
         <p class="flex gap-2 text-[15px] leading-relaxed">
@@ -197,7 +229,7 @@ $clientConfig = [
               <span v-if="ev.relay" class="tag">Relay</span>
             </span>
             <span class="mt-1.5 flex gap-1" aria-hidden="true">
-              <span v-for="(v, s) in ev.places" :key="s" class="chip" :class="chipClass(ev, s)"></span>
+              <span v-for="(v, s) in ev.places" :key="s" class="chip" :class="[chipClass(ev, s), { 'chip-flag': isFlagged(ev, s) }]"></span>
             </span>
           </span>
           <span v-if="needsAttention(ev)" class="text-warn" title="Needs attention" v-html="icon('alert')"></span>
@@ -216,10 +248,17 @@ $clientConfig = [
               </div>
               <div class="seg flex-1" role="group" :aria-label="ordinal(s + 1) + ' place'">
                 <button v-for="opt in options" :key="opt.value" type="button" class="seg-btn"
-                        :class="['opt-' + opt.value, { 'is-over': v === opt.value && isOver(ev, s) }]"
+                        :class="['opt-' + opt.value, { 'is-over': v === opt.value && isOver(ev, s), 'is-alt': isAlt(ev, s, opt.value) }]"
                         :aria-pressed="v === opt.value ? 'true' : 'false'" :disabled="!canEdit" @click="pick(ev, s, opt.value)">{{ opt.label }}</button>
               </div>
               <div class="w-12 shrink-0 whitespace-nowrap text-right text-[15px] font-semibold tabular-nums" :class="pointsClass(ev, s)">{{ rowPoints(ev, s) }}</div>
+            </div>
+
+            <div v-if="isFlagged(ev, s)" class="mb-2 ml-14 mt-1 rounded-xl border border-[#E8C48A] bg-warn-tint p-3 text-warn">
+              <p class="text-[15px] leading-snug"><span class="font-semibold">Check {{ ordinal(s + 1) }} place.</span> {{ flagText(ev, s) }}</p>
+              <div v-if="canEdit" class="mt-2 flex flex-wrap gap-1.5">
+                <button v-for="c in flagChoices(ev, s)" :key="c.value" type="button" class="pill" @click="pick(ev, s, c.value)">{{ c.label }}</button>
+              </div>
             </div>
 
             <div v-for="g in tiesEndingAt(ev, s)" :key="'tie' + g.start" class="mb-2 ml-14 mt-1 rounded-xl border border-ink/15 bg-white p-3">
@@ -312,6 +351,10 @@ $clientConfig = [
             <p class="text-[15px] leading-relaxed">
               {{ card.locked ? 'This scorecard is locked. Nobody can change places until you unlock it.' : 'Lock the scorecard when the meet is over. Nobody, including scorers with the link, can change places until you unlock it.' }}
             </p>
+            <p v-if="!card.locked && flagged.length" class="mt-2 flex gap-2 text-[15px] leading-relaxed text-warn">
+              <span class="mt-0.5 shrink-0" v-html="icon('alert')"></span>
+              <span>Scorers entered different results for {{ flagged.length === 1 ? '1 place' : flagged.length + ' places' }}. Check {{ flagged.length === 1 ? 'it' : 'them' }} before you lock.</span>
+            </p>
             <button type="button" class="mt-3 w-full" :class="card.locked ? 'btn-primary' : 'btn-secondary'" :disabled="locking" @click="setLock(!card.locked)">
               <span v-html="icon(card.locked ? 'unlock' : 'lock')"></span>{{ card.locked ? 'Unlock scorecard' : 'Lock scorecard' }}
             </button>
@@ -400,6 +443,15 @@ $clientConfig = [
           </div>
           </template>
           <p v-else class="text-[15px] text-ink-soft">Unlock the scorecard to change teams, events or points.</p>
+        </template>
+
+        <!-- Discard entries that can't be sent -->
+        <template v-else-if="sheet === 'discard'">
+          <p class="text-[16px] leading-relaxed">The places entered on this phone that never reached the server will be removed. Nothing already saved on the server changes.</p>
+          <div class="mt-5 grid grid-cols-2 gap-2">
+            <button type="button" class="btn-secondary" @click="closeSheet">Keep them</button>
+            <button type="button" class="btn-danger" @click="confirmDiscard">Discard</button>
+          </div>
         </template>
 
         <!-- Clear an event -->

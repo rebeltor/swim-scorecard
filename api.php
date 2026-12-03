@@ -157,16 +157,18 @@ try {
             $id = requested_id();
             $store->checkWritable();
             $body = read_json_body();
-            $card = $store->update($id, function (array $card) use ($auth, $body, $config): array {
+            $results = [];
+            $card = $store->update($id, function (array $card) use ($auth, $body, $config, &$results): array {
                 if (!is_scorer($card, $auth)) {
                     throw new ApiError(403, 'This scorecard is view-only for you. Open the scorer link to enter places.');
                 }
                 if (($card['locked'] ?? false) === true) {
                     throw new ApiError(423, 'This scorecard is locked, so places can’t be changed. The organizer who created it can unlock it.');
                 }
-                return Scorecard::applyChanges(Scorecard::withDefaults($card, $config), $body['changes'] ?? null);
+                [$card, $results] = Scorecard::applyChanges(Scorecard::withDefaults($card, $config), $body['changes'] ?? null);
+                return $card;
             });
-            respond(output($card, $auth, $config));
+            respond(output($card, $auth, $config) + ['results' => $results]);
 
         case 'lock':
             require_app_post();

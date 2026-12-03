@@ -15,6 +15,13 @@ declare(strict_types=1);
  * "teams" holds the two team names and colors, "limits" how many from each team can
  * score per event, and "locked" stops all changes until the organizer who created
  * the scorecard ("createdBy") unlocks it.
+ *
+ * "applied" lists the ids of the most recent changes, so a change a phone sends again
+ * after a dropped connection is recognized and not applied a second time.
+ *
+ * "alts" holds, for a place where scorers entered different results, the other results that
+ * were entered. The place keeps the first result received and stays flagged until a scorer
+ * who can see every result picks one (see mergePlace).
  */
 final class Scorecard
 {
@@ -22,6 +29,7 @@ final class Scorecard
     public const MAX_PLACES = 12;
     public const POINT_ROWS = 8;
     public const MAX_CHANGES = 50;
+    public const APPLIED_MEMORY = 1500;
 
     private const VALUES = ['', 'H', 'A', 'T', 'DQ'];
 
@@ -104,32 +112,80 @@ final class Scorecard
     }
 
     /**
-     * Applies a batch of changes in order. Any invalid change rejects the whole batch.
+     * Applies a batch of changes in order and reports what happened to each one.
+     *
+     * Phones give every change an id ("cid") when it is made and keep it until the server
+     * confirms it. A change whose id was already applied is skipped, so a phone that sends
+     * a change again after a dropped connection never applies it twice, and never puts back
+     * a value someone else has changed since. A change that can't be applied (for example,
+     * its event was removed) is skipped and reported, and the rest of the batch still goes in.
+     *
+     * "conflicts" lists the changes whose result differed from one another scorer had already
+     * entered for the same place. Those places are flagged for a scorer to check.
+     *
+     * Returns [card, ['applied' => cids, 'duplicate' => cids, 'skipped' => [[cid, error], ...],
+     * 'conflicts' => cids]].
      */
     public static function applyChanges(array $card, mixed $changes): array
     {
         if (!is_array($changes) || !array_is_list($changes) || $changes === [] || count($changes) > self::MAX_CHANGES) {
             throw new ApiError(400, 'Send between 1 and ' . self::MAX_CHANGES . ' changes at a time.');
         }
+        $applied = array_values(array_filter((array) ($card['applied'] ?? []), 'is_string'));
+        $seen = array_flip($applied);
+        $results = ['applied' => [], 'duplicate' => [], 'skipped' => [], 'conflicts' => []];
+        $changed = false;
         foreach ($changes as $change) {
-            if (!is_array($change)) {
-                throw new ApiError(400, 'Each change must be an object.');
+            $cid = is_array($change) ? self::changeId($change['cid'] ?? null) : null;
+            if ($cid !== null && isset($seen[$cid])) {
+                $results['duplicate'][] = $cid;
+                continue;
             }
-            $card = self::applyChange($card, $change);
+            try {
+                if (!is_array($change)) {
+                    throw new ApiError(400, 'Each change must be an object.');
+                }
+                $collided = false;
+                $card = self::applyChange($card, $change, $collided);
+            } catch (ApiError $e) {
+                if ($e->status >= 500) {
+                    throw $e;
+                }
+                $results['skipped'][] = ['cid' => $cid ?? '', 'error' => $e->getMessage()];
+                continue;
+            }
+            $changed = true;
+            if ($cid !== null) {
+                $seen[$cid] = true;
+                $applied[] = $cid;
+                $results['applied'][] = $cid;
+                if ($collided) {
+                    $results['conflicts'][] = $cid;
+                }
+            }
         }
-        $card['version'] = (int) ($card['version'] ?? 0) + 1;
-        $card['updated'] = time();
-        return self::normalize($card);
+        $card['applied'] = array_slice($applied, -self::APPLIED_MEMORY);
+        if ($changed) {
+            $card['version'] = (int) ($card['version'] ?? 0) + 1;
+            $card['updated'] = time();
+        }
+        return [self::normalize($card), $results];
+    }
+
+    private static function changeId(mixed $cid): ?string
+    {
+        return is_string($cid) && preg_match('/^[A-Za-z0-9_-]{8,40}$/', $cid) === 1 ? $cid : null;
     }
 
     /**
-     * Makes sure "splits" is written as a JSON object even when it is empty.
+     * Makes sure "splits" and "alts" are written as JSON objects even when they are empty.
      */
     public static function normalize(array $card): array
     {
         foreach ($card['events'] as &$event) {
             $event['places'] = array_values($event['places']);
             $event['splits'] = (object) ($event['splits'] ?? []);
+            $event['alts'] = (object) self::altsOf($event);
         }
         unset($event);
         return $card;
@@ -145,28 +201,39 @@ final class Scorecard
         if (!$isScorer) {
             unset($card['editKey']);
         }
-        unset($card['createdBy']);
+        unset($card['createdBy'], $card['applied']);
         $card['isScorer'] = $isScorer;
         $card['canEdit'] = $isScorer && !$card['locked'];
         $card['canLock'] = $canLock;
         return $card;
     }
 
-    private static function applyChange(array $card, array $change): array
+    /**
+     * Applies one change. $collided is set to true when the change entered a result for a
+     * place that differs from one another scorer had already entered there.
+     */
+    private static function applyChange(array $card, array $change, bool &$collided): array
     {
         switch ($change['op'] ?? null) {
             case 'set':
                 $i = self::eventIndex($card, $change);
-                $count = count($card['events'][$i]['places']);
+                $event = $card['events'][$i];
+                $count = count($event['places']);
                 $slot = self::int($change['slot'] ?? null, 0, min($count, self::MAX_PLACES - 1), 'place');
+                $value = self::placeValue($change['value'] ?? null);
+                $was = array_key_exists('was', $change) && $change['was'] !== null ? self::placeValue($change['was']) : null;
+                $knew = self::placeValues($change['knew'] ?? []);
                 if ($slot === $count) {
-                    $card['events'][$i]['places'][] = '';
+                    $event['places'][] = '';
                 }
-                $value = $change['value'] ?? null;
-                if (!is_string($value) || !in_array($value, self::VALUES, true)) {
-                    throw new ApiError(400, 'A place can only be Home, Away, Tie, DQ or empty.');
+                $alts = self::altsOf($event);
+                [$event['places'][$slot], $left, $collided] = self::mergePlace($event['places'][$slot], $alts[$slot] ?? [], $value, $was, $knew);
+                unset($alts[$slot]);
+                if ($left !== []) {
+                    $alts[$slot] = $left;
                 }
-                $card['events'][$i]['places'][$slot] = $value;
+                $event['alts'] = $alts;
+                $card['events'][$i] = $event;
                 return $card;
 
             case 'split':
@@ -186,8 +253,9 @@ final class Scorecard
                 $count = self::int($change['count'] ?? null, 1, self::MAX_PLACES, 'number of places');
                 $places = $card['events'][$i]['places'];
                 if ($count < count($places)) {
-                    foreach (array_slice($places, $count) as $value) {
-                        if ($value !== '') {
+                    $alts = self::altsOf($card['events'][$i]);
+                    for ($slot = $count; $slot < count($places); $slot++) {
+                        if ($places[$slot] !== '' || isset($alts[$slot])) {
                             throw new ApiError(409, 'Clear the last place before removing it.');
                         }
                     }
@@ -200,8 +268,40 @@ final class Scorecard
 
             case 'clear':
                 $i = self::eventIndex($card, $change);
-                $card['events'][$i]['places'] = array_fill(0, count($card['events'][$i]['places']), '');
-                $card['events'][$i]['splits'] = [];
+                $event = $card['events'][$i];
+                if (!array_key_exists('was', $change) || $change['was'] === null) {
+                    // Older copies of the app don't say what they showed. Their Clear empties the event, as it always did.
+                    $event['places'] = array_fill(0, count($event['places']), '');
+                    $event['splits'] = [];
+                    $event['alts'] = [];
+                    $card['events'][$i] = $event;
+                    return $card;
+                }
+                // Each place is emptied by the same rule as a single entry, so Clear removes what
+                // the phone was showing and leaves a result it never showed.
+                $was = self::placeValues($change['was']);
+                $knew = $change['knew'] ?? [];
+                if (!is_array($knew) || count($knew) > self::MAX_PLACES) {
+                    throw new ApiError(400, 'That change is not valid.');
+                }
+                $alts = self::altsOf($event);
+                foreach ($event['places'] as $slot => $kept) {
+                    [$event['places'][$slot], $left] = self::mergePlace($kept, $alts[$slot] ?? [], '', $was[$slot] ?? '', self::placeValues($knew[$slot] ?? []));
+                    unset($alts[$slot]);
+                    if ($left !== []) {
+                        $alts[$slot] = $left;
+                    }
+                }
+                $event['alts'] = $alts;
+                // A tie's "who tied" choice goes when its place does.
+                $splits = (array) ($event['splits'] ?? []);
+                foreach (array_keys($splits) as $slot) {
+                    if (($event['places'][$slot] ?? '') !== 'T') {
+                        unset($splits[$slot]);
+                    }
+                }
+                $event['splits'] = $splits;
+                $card['events'][$i] = $event;
                 return $card;
 
             case 'rename':
@@ -247,6 +347,103 @@ final class Scorecard
         throw new ApiError(400, 'Unknown change.');
     }
 
+    /**
+     * Decides what happens to one place when a phone changes it.
+     *
+     * $kept is the result on the scorecard and $alts the other results entered for the place
+     * that a scorer still has to check. $value is what the phone entered, $was the result it
+     * was showing for the place just before, and $knew the other results it was showing as
+     * waiting. Two phones can be out of touch for a while (no connection, or the few seconds
+     * between refreshes), so $was can be out of date.
+     *
+     * - The phone was showing the current result and every waiting one: its entry stands and
+     *   settles the place.
+     * - The phone was showing the current result but not every waiting one: its entry replaces
+     *   the result on the scorecard, and the results it hadn't shown keep waiting.
+     * - The phone was showing an older result, so someone else changed the place in the
+     *   meantime: the result on the scorecard stays, and a different entry from the phone
+     *   waits with the others.
+     *
+     * So a result is never replaced by a phone that wasn't showing it. An empty place is not
+     * a result: emptying a place never waits as an alternative, and an entry for a place
+     * that is empty on the scorecard always goes in.
+     *
+     * Returns [kept, alts, collided]. "collided" is true when the phone's entry is waiting
+     * and is not the result on the scorecard.
+     */
+    private static function mergePlace(string $kept, array $alts, string $value, ?string $was, array $knew): array
+    {
+        $without = static fn (array $list, string $drop): array => array_values(array_filter($list, static fn ($v) => $v !== $drop));
+        $collided = false;
+        if ($was === null) {
+            // Older copies of the app don't say what they showed. Their entry applies as it always did.
+            $kept = $value;
+            $alts = $without($alts, $value);
+        } elseif ($was === $kept) {
+            $alts = array_diff($alts, $knew) === [] ? [] : $without($alts, $value);
+            $kept = $value;
+        } else {
+            // If the result the phone was showing is itself waiting, the phone is changing its own earlier entry.
+            $alts = $without($alts, $was);
+            if ($value !== '' && $kept === '') {
+                $kept = $value;
+            } elseif ($value !== '' && $value !== $kept) {
+                if (!in_array($value, $alts, true)) {
+                    $alts[] = $value;
+                }
+                $collided = true;
+            }
+        }
+        if ($kept === '' && $alts !== []) {
+            // The place was emptied by a phone that wasn't showing every result. The oldest one left takes it.
+            $kept = array_shift($alts);
+        }
+        return [$kept, $alts, $collided];
+    }
+
+    /** The other results waiting to be checked, by place: [place => [value, ...]]. */
+    private static function altsOf(array $event): array
+    {
+        $alts = [];
+        $count = count($event['places']);
+        foreach ((array) ($event['alts'] ?? []) as $slot => $list) {
+            if (!is_int($slot) && !(is_string($slot) && ctype_digit($slot))) {
+                continue;
+            }
+            $slot = (int) $slot;
+            if ($slot >= $count || !is_array($list)) {
+                continue;
+            }
+            $kept = $event['places'][$slot];
+            $clean = [];
+            foreach ($list as $value) {
+                if (is_string($value) && $value !== '' && in_array($value, self::VALUES, true) && $value !== $kept && !in_array($value, $clean, true)) {
+                    $clean[] = $value;
+                }
+            }
+            if ($clean !== []) {
+                $alts[$slot] = $clean;
+            }
+        }
+        return $alts;
+    }
+
+    private static function placeValue(mixed $value): string
+    {
+        if (!is_string($value) || !in_array($value, self::VALUES, true)) {
+            throw new ApiError(400, 'A place can only be a team, Tie, DQ or empty.');
+        }
+        return $value;
+    }
+
+    private static function placeValues(mixed $list): array
+    {
+        if (!is_array($list) || count($list) > self::MAX_PLACES) {
+            throw new ApiError(400, 'That change is not valid.');
+        }
+        return array_map([self::class, 'placeValue'], $list);
+    }
+
     private static function newEvent(string $id, string $name, bool $relay): array
     {
         return [
@@ -255,6 +452,7 @@ final class Scorecard
             'relay' => $relay,
             'places' => array_fill(0, $relay ? 4 : 6, ''),
             'splits' => [],
+            'alts' => [],
         ];
     }
 
@@ -334,7 +532,7 @@ final class Scorecard
                 return $i;
             }
         }
-        throw new ApiError(409, 'That event was removed by someone else. The scorecard has been reloaded.');
+        throw new ApiError(409, 'That event was removed from the scorecard.');
     }
 
     private static function int(mixed $value, int $min, int $max, string $label): int

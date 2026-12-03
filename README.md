@@ -42,6 +42,12 @@
 
   Changes show up on everyone's phone within a few seconds.
 
+- **Two results for one place:** if two scorers enter different results for the same place before
+  their phones have caught up with each other (usually because one was offline), the result that
+  reached the server first counts for now. The place is flagged on every phone: a banner at the
+  top, a warning on the event, and a box under the place that asks which result is right. Tap the
+  right one and the flag clears for everyone.
+
 - **Teams:** tap the gear icon > **Teams** to rename the teams (up to 10 characters, since the
   names go on the buttons) and pick their colors. New scorecards use JD in red and Opp in orange,
   set in `config.php`.
